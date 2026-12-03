@@ -1,6 +1,6 @@
 # AtlasAlign Lite
 
-Align mouse brain sections to the Allen Mouse Brain Atlas in Fiji/ImageJ2. Pick a brain region and export the original microscope pixels inside it. The development build also lets you train cell detectors, measure regions in 2D or 3D, and trace injury across a series.
+Align mouse brain sections to the Allen Mouse Brain Atlas in Fiji/ImageJ2. Pick a brain region and export its raw image crop, mask and ROI outline. The development build also lets you train cell detectors, measure regions in 2D or 3D, and trace injury across a series.
 
 **[Download the Fiji plugin · beta.3](https://github.com/meghamsh738/atlasalign/releases/download/v0.1.0-beta.3/atlasalign-lite-0.1.0-beta.3.zip)**　·　[Installation](docs/community/INSTALLATION.md)　·　[Quick start](docs/community/QUICKSTART.md)　·　[All guides](docs/community/README.md)
 

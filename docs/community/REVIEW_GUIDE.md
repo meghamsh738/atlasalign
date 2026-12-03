@@ -5,7 +5,7 @@ These instructions apply to the development source. [Find the released Fiji down
 Install the plugin and finish **Atlas Setup** first. For real work open your
 original image in Fiji. The review intake lets you choose the structural channel,
 optical Z and time point explicitly.
-Source pixels and calibration stay unchanged; exports use source coordinates.
+The raw crop preserves source intensities and calibration. Crop and mask coordinates start at the crop origin, recorded as an offset in the manifest. The source-coordinate ROI can be reopened on the original image.
 
 For a redistributable UI demonstration, open `demo/synthetic-slide.ijm` in Fiji's
 Script Editor and run it as an ImageJ macro. It creates three synthetic ovals
