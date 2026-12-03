@@ -1171,8 +1171,10 @@ public final class CciWorkspacePanel extends JPanel implements AutoCloseable {
     }
 
     private JPanel serialPanel() {
-        final JPanel panel = new JPanel(new BorderLayout(7, 7));
-        final JPanel plan = new JPanel(new java.awt.GridLayout(0, 1, 6, 4));
+        // Keep enough height for section rows and the summary at compact window sizes,
+        // including platforms with taller table headers and scrollbars.
+        final JPanel panel = new JPanel(new BorderLayout(7, 2));
+        final JPanel plan = new JPanel(new java.awt.GridLayout(0, 1, 6, 2));
         plan.setBorder(BorderFactory.createTitledBorder(
                 "Sampling plan · section spacing is separate from cut thickness and optical Z"));
         final JPanel planFields = new JPanel(new java.awt.GridLayout(1, 2, 8, 0));
@@ -1204,7 +1206,7 @@ public final class CciWorkspacePanel extends JPanel implements AutoCloseable {
         recordsConstraints.weighty = 0.6;
         recordsConstraints.fill = java.awt.GridBagConstraints.BOTH;
         serialTables.add(sectionScroll, recordsConstraints);
-        final JPanel tables = new JPanel(new BorderLayout(3, 3));
+        final JPanel tables = new JPanel(new BorderLayout(3, 1));
         tables.add(seriesResultState, BorderLayout.NORTH);
         tables.add(serialTables, BorderLayout.CENTER);
         panel.add(tables, BorderLayout.CENTER);
@@ -1224,7 +1226,7 @@ public final class CciWorkspacePanel extends JPanel implements AutoCloseable {
         redoSeriesAction.addActionListener(event -> redoSeriesEdit());
         var remove = buttonAction("Remove selected", "cciRemoveSection",
                 this::removeSelectedSection);
-        var serialActions = new JPanel(new java.awt.GridLayout(0, 4, 5, 4));
+        var serialActions = new JPanel(new java.awt.GridLayout(0, 4, 5, 2));
         for (var action : List.of(addCurrent, replaceSectionAction, importSections,
                 remove, undoSeriesAction, redoSeriesAction, measureSeries)) serialActions.add(action);
         panel.add(serialActions, BorderLayout.SOUTH);

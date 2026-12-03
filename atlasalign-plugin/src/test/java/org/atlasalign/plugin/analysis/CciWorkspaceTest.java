@@ -472,6 +472,15 @@ class CciWorkspaceTest {
 
     private static void assertSerialControlsFit(AnalysisWorkspacePanel workspace,
             boolean summaryPresent) {
+        // Exercise a platform with taller scrollbars than the local default.
+        var recordsForSizing = (JTable) find(workspace, "cciSerialSections");
+        var recordsScroll = (JScrollPane) recordsForSizing.getParent().getParent();
+        recordsScroll.getHorizontalScrollBar().setPreferredSize(new java.awt.Dimension(16, 26));
+        var summaryForSizing = (JTable) find(workspace, "cciSeriesResults");
+        if (summaryForSizing != null) {
+            var summaryScroll = (JScrollPane) summaryForSizing.getParent().getParent();
+            summaryScroll.getHorizontalScrollBar().setPreferredSize(new java.awt.Dimension(16, 26));
+        }
         for (int[] size : new int[][] {{820, 650}, {1020, 760}, {1280, 900}}) {
             workspace.setSize(size[0], size[1]);
             layout(workspace);
