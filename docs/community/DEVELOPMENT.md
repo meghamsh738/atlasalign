@@ -2,6 +2,10 @@
 
 The [beta.3 download](INSTALLATION.md) is the packaged public release. Build this branch to evaluate the newer slide finder, border fitting, manual region placement, cell training, injury analysis and assistant connection.
 
+## Try a GitHub Actions build
+
+Open [Beta build and package](https://github.com/meghamsh738/atlasalign/actions/workflows/beta.yml) and select a **successful** run for the branch and commit you want. Sign in to GitHub to download its platform artifact. Extract the artifact and open the `atlasalign-lite-…zip` plugin bundle inside. Follow steps 3–4 below using a separate Fiji installation. If the run has no available artifact, build the source locally.
+
 ## Build and install
 
 1. Install a JDK (Java 17 or newer), Maven and Python 3.10 or newer. Open a terminal in the repository root.

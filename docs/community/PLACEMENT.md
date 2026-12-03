@@ -10,6 +10,8 @@ Open your image in Fiji and choose **Plugins → AtlasAlign Lite → Review Atla
 | Two separated hemispheres | **Disjoined** | Inspect the pose of each piece and both edges facing the gap. A tear within one hemisphere does not by itself make two atlas halves. |
 | One identifiable region in incomplete tissue | **Place an atlas region manually** | Check the region directly against its local anatomy. |
 
+If the tissue extends across the midline but the remnant suggestion misses it, use **Full** placement with manual landmark pairs to position the midline. Adjust the border only where tissue is visible. On one tested partial section this improved the midline, while portions of the outer rim still needed review.
+
 ## Fit the border
 
 1. In **Outline & plane**, check the cyan tissue outline and the atlas position. An optional [DeepSlice suggestion](DEEPSLICE_PREVIEW.md) supplies a starting plane. Look for an internal landmark such as the dentate granule layer or corpus callosum.
