@@ -45,7 +45,7 @@ public final class NumericNpy {
             final int headerSize = version == 1 ? Short.toUnsignedInt(prefix.getShort(8)) : prefix.getInt(8);
             if (headerSize < 1 || headerSize > 65536) throw new IOException("Invalid NPY header length");
             final var headerBytes = ByteBuffer.allocate(headerSize); file.position(start);
-            while (headerBytes.hasRemaining()) if (file.read(headerBytes) < 0) throw new IOException("Truncated NPY header");
+            readFully(file, headerBytes);
             final String header = new String(headerBytes.array(), StandardCharsets.UTF_8);
             final var dtypeMatch = Pattern.compile("['\"]descr['\"]\\s*:\\s*['\"]([<>=|][uif][1248])['\"]").matcher(header);
             final var shapeMatch = Pattern.compile("['\"]shape['\"]\\s*:\\s*\\(([0-9, ]+)\\)").matcher(header);
@@ -62,12 +62,28 @@ public final class NumericNpy {
                 for (int d : dimensions) bytes = Math.multiplyExact(bytes, d);
                 if (bytes > maximumBytes || bytes > Integer.MAX_VALUE || file.size() != start + (long) headerSize + bytes)
                     throw new IOException("NPY size exceeds the supported limit or does not match its header");
-                final var data = file.map(FileChannel.MapMode.READ_ONLY, start + (long) headerSize, bytes);
+                final ByteBuffer data = readPayload(file, (int) bytes);
                 data.order(dtype.charAt(0) == '>' ? ByteOrder.BIG_ENDIAN : dtype.charAt(0) == '=' ? ByteOrder.nativeOrder() : ByteOrder.LITTLE_ENDIAN);
                 return new Array(dtype, dimensions.stream().mapToInt(Integer::intValue).toArray(), data);
             } catch (NumberFormatException | ArithmeticException e) { throw new IOException("Invalid NPY dimensions", e); }
         }
     }
+    private static ByteBuffer readPayload(FileChannel file, int bytes) throws IOException {
+        if (!System.getProperty("os.name").startsWith("Windows")) {
+            return file.map(FileChannel.MapMode.READ_ONLY, file.position(), bytes);
+        }
+        // Windows locks mapped files even after the channel closes. Release the file
+        // before publishing its directory, while keeping the array readable by callers.
+        final ByteBuffer buffer;
+        try {
+            buffer = ByteBuffer.allocateDirect(bytes);
+        } catch (OutOfMemoryError error) {
+            throw new IOException("Not enough memory to read this NPY array. Use a smaller field or increase Fiji's memory allocation.", error);
+        }
+        readFully(file, buffer);
+        return buffer.flip();
+    }
+
     public static void header(final OutputStream output, final String dtype, final int... shape) throws IOException {
         if (!Set.of("|u1", "<u2", "<u4", "<f4").contains(dtype)) throw new IllegalArgumentException("Unsupported output dtype");
         if (shape.length < 2 || shape.length > 4 || Arrays.stream(shape).anyMatch(d -> d < 1)) throw new IllegalArgumentException("Invalid NPY dimensions");
@@ -115,6 +131,8 @@ public final class NumericNpy {
     }
     static void check(final BooleanSupplier cancelled) { if (cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException("Detection cancelled"); }
     private static void readFully(final FileChannel file, final ByteBuffer buffer) throws IOException {
-        while (buffer.hasRemaining()) if (file.read(buffer) < 0) throw new IOException("Truncated NPY header");
+        while (buffer.hasRemaining()) {
+            if (file.read(buffer) < 0) throw new IOException("Truncated NPY file");
+        }
     }
 }

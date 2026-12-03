@@ -387,6 +387,44 @@ class DetectionWorkflowTest {
         Files.writeString(temporary.resolve("fake.npy"), "pickle");
         assertThrows(IOException.class, () -> NumericNpy.read(temporary.resolve("fake.npy"), 100));
     }
+    @Test void npyArrayRemainsReadableWhenItsContainingDirectoryIsPublished() throws Exception {
+        final var source = new AnalysisFixtures.Source();
+        final var job = AnalysisFixtures.job(source, "move-npy", AnalysisSelection.Mode.PLANE_2D);
+        final var bounds = new SourcePixelReader.Bounds(20, 31, 9, 7);
+        final Path pending = Files.createDirectory(temporary.resolve("pending"));
+        NumericNpy.writeSource(pending.resolve("input.npy"), job, source, bounds, () -> false);
+        final var array = NumericNpy.read(pending.resolve("input.npy"), 1024 * 1024);
+        final double firstValue = array.value(0);
+
+        final Path published = temporary.resolve("published");
+        Files.move(pending, published, StandardCopyOption.ATOMIC_MOVE);
+        assertTrue(Files.isRegularFile(published.resolve("input.npy")));
+        assertEquals(firstValue, array.value(0), "the live array must remain usable after the directory move");
+    }
+    @Test void npyReadsBigEndianUnsignedValuesExactly() throws Exception {
+        final var encoded = new ByteArrayOutputStream();
+        NumericNpy.header(encoded, "<u2", 1, 2);
+        final byte[] header = encoded.toByteArray();
+        final byte[] dtype = "<u2".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        boolean found = false;
+        for (int i = 0; i <= header.length - dtype.length; i++) {
+            if (header[i] == dtype[0] && header[i + 1] == dtype[1] && header[i + 2] == dtype[2]) {
+                header[i] = '>';
+                found = true;
+                break;
+            }
+        }
+        assertTrue(found);
+        final Path file = temporary.resolve("big-endian.npy");
+        try (var output = Files.newOutputStream(file)) {
+            output.write(header);
+            output.write(ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
+                    .putShort((short) 0x1234).putShort((short) 0xabcd).array());
+        }
+        final var array = NumericNpy.read(file, 4);
+        assertEquals(0x1234, array.value(0));
+        assertEquals(0xabcd, array.value(1));
+    }
     @Test void instancesStayUniqueInThreeDimensionsAndPredictionRoundTripsExactly() throws Exception {
         final var source = new AnalysisFixtures.Source(); var job = AnalysisFixtures.job(source, "roundtrip", AnalysisSelection.Mode.STACK_3D);
         final var result = new DetectionService(source, fixtureRunner()).run(job, preset(job, true), temporary, false, () -> false, (s, p) -> { });
@@ -639,9 +677,16 @@ class DetectionWorkflowTest {
     @Test void commandRequestsIdentityNotClassLabelsAndNeverUsesShellStringInterpolation() throws Exception {
         var job = AnalysisFixtures.job(new AnalysisFixtures.Source(), "commands", AnalysisSelection.Mode.STACK_3D);
         var p = preset(job, true); var model = model("model with spaces.ilp", IlastikModelChecks.OBJECTS);
-        var args = LocalIlastik.command(p, model, Path.of("/tmp/raw.npy"), Path.of("/tmp/prob.npy"), Path.of("/tmp/objects.npy"));
+        final Path inputDirectory = temporary.resolve("input with spaces");
+        final Path raw = inputDirectory.resolve("raw.npy"), probabilities = inputDirectory.resolve("prob.npy");
+        final Path objects = inputDirectory.resolve("objects.npy");
+        final String expectedTable = "--table_filename=" + objects.resolveSibling("object-features.csv");
+        var args = LocalIlastik.command(p, model, raw, probabilities, objects);
+        assertEquals(p.executable(), args.get(0));
         assertTrue(args.contains("--export_source=Object Identities")); assertTrue(args.contains("--input_axes=zyxc"));
         assertTrue(args.contains("--readonly")); assertTrue(args.contains("--project=" + model));
+        assertTrue(args.contains("--raw_data=" + raw)); assertTrue(args.contains("--prediction_maps=" + probabilities));
+        assertTrue(args.contains("--output_filename_format=" + objects));
         assertFalse(args.stream().anyMatch(a -> a.startsWith("--table_filename=")));
         assertFalse(args.contains("--export_source=Object Predictions"));
         // Exact unset serialization must not trigger ilastik's unconfigured-table
@@ -651,8 +696,8 @@ class DetectionWorkflowTest {
                 if (hdf.object().exists("/ObjectClassification/ExportSettings")) hdf.object().delete("/ObjectClassification/ExportSettings");
                 hdf.opaque().writeArray("/ObjectClassification/ExportSettings", "", value.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             }
-            args = LocalIlastik.command(p, model, Path.of("/tmp/raw.npy"), Path.of("/tmp/prob.npy"), Path.of("/tmp/objects.npy"));
-            assertEquals(value.startsWith("configured"), args.contains("--table_filename=/tmp/object-features.csv"));
+            args = LocalIlastik.command(p, model, raw, probabilities, objects);
+            assertEquals(value.startsWith("configured"), args.contains(expectedTable));
         }
         // Real ilastik models use a scalar opaque dataset, whose bytes JHDF5's
         // array reader does not return. Exercise that exact on-disk shape too.

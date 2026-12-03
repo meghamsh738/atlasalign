@@ -40,6 +40,7 @@ import javax.swing.JScrollPane;
 import javax.swing.JSpinner;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
+import javax.swing.JViewport;
 import javax.swing.ListSelectionModel;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
@@ -82,8 +83,8 @@ final class WholeSlideBatchPanel extends JPanel {
     private final JLabel queueHeader = new JLabel();
     private final JLabel exportSelectionHeader = new JLabel();
     private final JButton open = new JButton("Open selected review");
-    private final JButton prepareCounts = new JButton("Prepare hippocampal counts…");
-    private final JButton manualRegion = new JButton("Place an atlas region manually");
+    private final JButton prepareCounts = new JButton("Hippocampal counts…");
+    private final JButton manualRegion = new JButton("Place atlas region…");
     private final JButton openNext = new JButton("Open next pending");
     private final JButton complete = new JButton("Mark complete");
     private final JButton batchExport = new JButton(
@@ -98,9 +99,9 @@ final class WholeSlideBatchPanel extends JPanel {
     private final JButton applyPreset = new JButton("Apply preset to selected");
     private final JButton suggestSections = new JButton("Suggest section markers");
     private final JButton cancelSuggestions = new JButton("Cancel suggestions");
-    private final JButton acceptProposals = new JButton("Accept selected proposals");
-    private final JButton removeMarkers = new JButton("Remove selected markers");
-    private final JButton commitSplit = new JButton("Commit split proposals");
+    private final JButton acceptProposals = new JButton("Accept proposals");
+    private final JButton removeMarkers = new JButton("Remove markers");
+    private final JButton commitSplit = new JButton("Apply split");
     private final JButton undoMarkerEdit = new JButton("Undo marker edit");
     private final JButton redoMarkerEdit = new JButton("Redo marker edit");
     private final JButton saveSectionSettings = new JButton("Save name / AP level");
@@ -189,9 +190,6 @@ final class WholeSlideBatchPanel extends JPanel {
                     Math.min(170, getHeight() / 6));
             sectionLists.setPreferredSize(new Dimension(350, queueHeight));
         }
-        final int inspectorPreviewHeight = getHeight() < 560 ? 80 : 136;
-        preview.setPreferredSize(new Dimension(280, inspectorPreviewHeight));
-        preview.setMinimumSize(new Dimension(100, inspectorPreviewHeight));
         super.doLayout();
         if (mainSplit != null && mainSplit.getWidth() > 0
                 && mainSplit.getWidth() != lastMainSplitWidth) {
@@ -393,6 +391,8 @@ final class WholeSlideBatchPanel extends JPanel {
         sectionProgress.setRows(5);
         addInspectorRow(inspector, sectionProgress);
         acceptProposals.setName("batchAcceptSelectedProposals");
+        acceptProposals.setToolTipText("Accept the selected proposals as section markers.");
+        removeMarkers.setToolTipText("Remove the selected markers from this slide.");
         removeMarkers.setName("batchRemoveSelectedMarkers");
         commitSplit.setName("batchCommitSplit");
         undoMarkerEdit.setName("batchUndoMarkerEdit");
@@ -1961,9 +1961,23 @@ final class WholeSlideBatchPanel extends JPanel {
         return area;
     }
 
-    private static final class InspectorPanel extends JPanel implements Scrollable {
+    private final class InspectorPanel extends JPanel implements Scrollable {
         private InspectorPanel() {
             super(new GridBagLayout());
+        }
+
+        @Override
+        public void doLayout() {
+            super.doLayout();
+            if (!(getParent() instanceof JViewport viewport) || viewport.getHeight() == 0) return;
+            // Border titles, buttons and scroll bars have different metrics on each platform.
+            // Size the first preview to the actual space below the two review buttons.
+            final int height = Math.max(48, Math.min(136, viewport.getHeight() - preview.getY() - 2));
+            if (preview.getPreferredSize().height != height) {
+                preview.setPreferredSize(new Dimension(280, height));
+                preview.setMinimumSize(new Dimension(100, height));
+                super.doLayout();
+            }
         }
 
         @Override

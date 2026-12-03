@@ -17,7 +17,7 @@ ROIs for measurements. Source images remain unchanged.
    selected marker**, **Split by drawn line**, or **Remove selected marker(s)**.
    Inspect a split preview before committing it. Marker Undo/Redo restores the
    whole operation.
-5. Select the corrected proposals and click **Accept selected proposals**. They
+5. Select the corrected proposals and click **Accept proposals**. They
    become **S** section markers. Open a section to align it and draw anatomical
    ROIs. Accepting a marker does not accept its anatomical alignment.
 
