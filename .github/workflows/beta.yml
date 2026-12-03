@@ -24,6 +24,9 @@ jobs:
           python-version: '3.11'
       - name: Prepare the same clean source distributed to beta users
         run: python scripts/prepare_public_snapshot.py --output public-source
+      - name: Prepare Fiji's pinned HDF5 libraries
+        working-directory: public-source
+        run: python .github/fiji-libraries/prepare.py
       - name: Full portable tests and build
         working-directory: public-source
         run: python scripts/test.py --ci

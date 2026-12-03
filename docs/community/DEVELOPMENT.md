@@ -16,7 +16,7 @@ Open [Beta build and package](https://github.com/meghamsh738/atlasalign/actions/
    python3 scripts/package_beta.py --output dist
    ```
 
-   On Windows, use `python` for `python3`. If you use a custom Maven repository, set `MAVEN_REPOSITORY` for both commands. The first build downloads Java dependencies.
+   On Windows, use `python` for `python3`. If you use a custom Maven repository, set `MAVEN_REPOSITORY` for both commands. The first build downloads Java dependencies. If SciJava is unavailable, run `python3 .github/fiji-libraries/prepare.py` first. It installs two checksum-verified libraries from Fiji’s [European update mirror](https://imagej.net/list-of-update-sites/) into your Maven cache. GitHub Actions uses the same files.
 3. In a separate copy of Fiji, install the six matching AtlasAlign JARs and the required Jackson JARs from the generated bundle. Follow the [installation guide](INSTALLATION.md) for directory locations and dependency checks. Use the JARs from the same build throughout.
 4. Restart that copy of Fiji and open **Plugins → AtlasAlign Lite → About AtlasAlign Lite**. Check the version, complete **Atlas Setup** and open your first section.
 

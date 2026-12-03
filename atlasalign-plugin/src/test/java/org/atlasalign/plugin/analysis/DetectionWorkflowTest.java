@@ -29,12 +29,15 @@ class DetectionWorkflowTest {
         return path;
     }
     private DetectionPreset preset(AnalysisJob job, boolean objects) throws Exception {
-        return new DetectionPreset(DetectionPreset.SCHEMA, "known fixture", "/bin/sh", DetectionPreset.Model.capture(model("pixel.ilp", IlastikModelChecks.PIXEL)),
+        return preset(job, objects, 2);
+    }
+    private DetectionPreset preset(AnalysisJob job, boolean objects, int timeoutSeconds) throws Exception {
+        return new DetectionPreset(DetectionPreset.SCHEMA, "known fixture", IlastikProcessFixture.javaExecutable(), DetectionPreset.Model.capture(model("pixel.ilp", IlastikModelChecks.PIXEL)),
                 objects ? DetectionPreset.Model.capture(model("objects.ilp", IlastikModelChecks.OBJECTS)) : null, job.selection().mode(), job.selection().channels(),
-                job.source().metadata().calibration(), job.source().metadata().bitDepth(), 1, .5, 1, 1024, 2, 64, "Synthetic acquisition fixture");
+                job.source().metadata().calibration(), job.source().metadata().bitDepth(), 1, .5, 1, 1024, timeoutSeconds, 64, "Synthetic acquisition fixture");
     }
     private DetectionPreset classFilteringPreset(AnalysisJob job) throws Exception {
-        return new DetectionPreset(DetectionPreset.SCHEMA, "known class-table fixture", "/bin/sh",
+        return new DetectionPreset(DetectionPreset.SCHEMA, "known class-table fixture", IlastikProcessFixture.javaExecutable(),
                 DetectionPreset.Model.capture(model("pixel.ilp", IlastikModelChecks.PIXEL)),
                 DetectionPreset.Model.capture(configuredObjectModel("objects-with-table.ilp")), job.selection().mode(), job.selection().channels(),
                 job.source().metadata().calibration(), job.source().metadata().bitDepth(), 1, .5, 1, 1024, 2, 64,
@@ -172,7 +175,7 @@ class DetectionWorkflowTest {
         var reopened = new DetectionBatch(); reopened.restore(file);
         assertEquals(DetectionBatch.State.WAITING_FOR_SOURCE, reopened.entries().get(0).state());
         reopened.add(job, p, source); assertEquals(1, reopened.entries().size());
-        reopened.run(temporary, () -> false, (s, f) -> {}); // /bin/sh is deliberately not an ilastik executable
+        reopened.run(temporary, () -> false, (s, f) -> {}); // Java is deliberately not an ilastik executable
         assertEquals(DetectionBatch.State.FAILED, reopened.entries().get(0).state());
         assertTrue(reopened.entries().get(0).output().isEmpty());
         reopened.retry(0); assertEquals(DetectionBatch.State.QUEUED, reopened.entries().get(0).state());
@@ -547,7 +550,7 @@ class DetectionWorkflowTest {
         final var source = new AnalysisFixtures.Source();
         final var job = AnalysisFixtures.job(source, "class-table-required", AnalysisSelection.Mode.PLANE_2D);
         final var legacyObjectModel = DetectionPreset.Model.capture(model("legacy-objects.ilp", IlastikModelChecks.OBJECTS));
-        final var filtering = new DetectionPreset(DetectionPreset.SCHEMA, "requires configured class table", "/bin/sh",
+        final var filtering = new DetectionPreset(DetectionPreset.SCHEMA, "requires configured class table", IlastikProcessFixture.javaExecutable(),
                 DetectionPreset.Model.capture(model("pixel.ilp", IlastikModelChecks.PIXEL)), legacyObjectModel,
                 job.selection().mode(), job.selection().channels(), job.source().metadata().calibration(), job.source().metadata().bitDepth(),
                 1, .5, 1, 1024, 2, 64, "Synthetic acquisition fixture", true);
@@ -573,14 +576,24 @@ class DetectionWorkflowTest {
         assertTrue(Files.readString(prepared.instructions()).contains("configure the object-table CSV export once before saving"));
         assertTrue(Files.readString(prepared.instructions()).contains("https://www.ilastik.org/documentation/objects/objects"));
         assertEquals(initialHash, source.snapshot().pixelSha256());
-        final Path marker = prepared.directory().resolve("launched-argument-count.txt");
-        final Path executable = prepared.directory().resolve("fake-ilastik-launcher.sh");
-        Files.writeString(executable, "#!/bin/sh\nprintf '%s' \"$#\" > \"${0%/*}/launched-argument-count.txt\"\n");
-        assertTrue(executable.toFile().setExecutable(true));
+        final Path marker = prepared.directory().resolve("launched-arguments.txt");
+        final Path executable = IlastikProcessFixture.shellExecutable();
         final Process process = DetectionTrainingHandoff.launchIlastik(executable.toString());
-        assertTrue(process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)); assertEquals(0, process.exitValue());
-        assertEquals("0", Files.readString(marker));
-        assertThrows(IOException.class, () -> DetectionTrainingHandoff.launchIlastik("/missing/ilastik"));
+        try {
+            IlastikProcessFixture.requestLaunchArguments(process, marker);
+            assertTrue(process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue());
+            final String arguments = Files.readString(marker).strip();
+            if (IlastikProcessFixture.windows()) {
+                // cmd.exe reports its original command line, including its executable.
+                final String command = arguments.startsWith("\"") && arguments.endsWith("\"")
+                        ? arguments.substring(1, arguments.length() - 1) : arguments;
+                assertTrue(Files.isSameFile(executable, Path.of(command)), "no image argument should be supplied");
+            } else assertEquals("0", arguments);
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+        assertThrows(IOException.class, () -> DetectionTrainingHandoff.launchIlastik(temporary.resolve("missing-ilastik").toString()));
     }
     private static DetectionReview.ObjectEdit byId(DetectionReview review, String id) {
         return review.snapshot().objects().stream().filter(o -> o.id().equals(id)).findFirst().orElseThrow();
@@ -858,16 +871,16 @@ class DetectionWorkflowTest {
     @Test void childProcessTimeoutAndCancellationAreBounded() throws Exception {
         var job = AnalysisFixtures.job(new AnalysisFixtures.Source(), "cancelprocess", AnalysisSelection.Mode.PLANE_2D);
         var p = preset(job, false); var stop = new AtomicBoolean(true);
-        assertThrows(java.util.concurrent.CancellationException.class, () -> LocalIlastik.run(List.of("/bin/sleep", "30"), p, temporary.resolve("cancel.log"), stop::get));
+        assertThrows(java.util.concurrent.CancellationException.class, () -> LocalIlastik.run(IlastikProcessFixture.command("sleep"), p, temporary.resolve("cancel.log"), stop::get));
         long start = System.nanoTime();
-        assertThrows(IOException.class, () -> LocalIlastik.run(List.of("/bin/sleep", "30"), p, temporary.resolve("timeout.log"), () -> false));
-        assertTrue((System.nanoTime() - start) / 1e9 < 6);
-        var failingScript = temporary.resolve("launch-error.sh");
-        Files.writeString(failingScript, "printf 'Launch error\\n'\nsleep 30\n");
+        var timeout = assertThrows(IOException.class, () -> LocalIlastik.run(IlastikProcessFixture.command("sleep"), p, temporary.resolve("timeout.log"), () -> false));
+        assertTrue(timeout.getMessage().contains("timed out"));
+        assertTrue((System.nanoTime() - start) / 1e9 < 10);
+        var launchPreset = preset(job, false, 15);
         start = System.nanoTime();
-        var failure = assertThrows(IOException.class, () -> LocalIlastik.run(List.of("/bin/sh", failingScript.toString()), p, temporary.resolve("launch-error.log"), () -> false));
+        var failure = assertThrows(IOException.class, () -> LocalIlastik.run(IlastikProcessFixture.command("launch-error"), launchPreset, temporary.resolve("launch-error.log"), () -> false));
         assertTrue(failure.getMessage().contains("could not start"));
-        assertTrue((System.nanoTime() - start) / 1e9 < 2);
+        assertTrue((System.nanoTime() - start) / 1e9 < 10);
     }
     @Test void presetAndEmptyCciCapturePersistButRegionalMeasurementsRequireRois() throws Exception {
         var source = new AnalysisFixtures.Source(); var job = AnalysisFixtures.job(source, "empty", AnalysisSelection.Mode.PLANE_2D);

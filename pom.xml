@@ -160,6 +160,16 @@
 
   <repositories>
     <repository>
+      <id>central</id>
+      <url>https://repo.maven.apache.org/maven2</url>
+      <snapshots><enabled>false</enabled></snapshots>
+    </repository>
+    <repository>
+      <id>ome-releases</id>
+      <url>https://artifacts.openmicroscopy.org/artifactory/maven</url>
+      <snapshots><enabled>false</enabled></snapshots>
+    </repository>
+    <repository>
       <id>scijava.public</id>
       <url>https://maven.scijava.org/content/groups/public</url>
     </repository>

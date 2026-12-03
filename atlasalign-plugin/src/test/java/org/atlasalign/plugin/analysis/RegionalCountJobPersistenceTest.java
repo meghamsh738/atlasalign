@@ -267,7 +267,7 @@ final class RegionalCountJobPersistenceTest {
         final Path pixel = model("pixel-" + job.jobId() + ".ilp", IlastikModelChecks.PIXEL);
         final Path objects = model("objects-" + job.jobId() + ".ilp", IlastikModelChecks.OBJECTS);
         return new DetectionPreset(DetectionPreset.SCHEMA, "regional-count regression",
-                "/bin/sh", DetectionPreset.Model.capture(pixel), DetectionPreset.Model.capture(objects),
+                IlastikProcessFixture.javaExecutable(), DetectionPreset.Model.capture(pixel), DetectionPreset.Model.capture(objects),
                 job.selection().mode(), job.selection().channels(),
                 job.source().metadata().calibration(), job.source().metadata().bitDepth(),
                 1, .5, 1, 1024, 2, 64, "Synthetic regression acquisition");
