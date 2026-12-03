@@ -8,11 +8,13 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import org.atlasalign.application.manual.StackedPieceTransform2D;
 import org.atlasalign.application.manual.BoundaryAuthoritativeTransform2D;
 import org.atlasalign.application.manual.BoundaryFitModel;
 import org.atlasalign.application.manual.ManualHemisphereWarp2D;
 import org.atlasalign.application.manual.ManualSidePlacement2D;
 import org.atlasalign.application.manual.ManualWarpControl;
+import org.atlasalign.application.manual.ManualWarpControlOrigin;
 import org.atlasalign.application.manual.ManualOutlineWarp2D;
 import org.atlasalign.application.manual.ReviewedOutlineTransform2D;
 import org.atlasalign.core.AffineTransform2D;
@@ -29,7 +31,10 @@ public sealed interface ReviewEdit permits
         ReviewEdit.Scale,
         ReviewEdit.ScaleAxes,
         ReviewEdit.ApplyAssistedBoundaryFit,
+        ReviewEdit.ApplySetupOutlineFit,
+        ReviewEdit.FitStackedSection,
         ReviewEdit.ApplyManualBoundaryWarp,
+        ReviewEdit.ApplyManualBoundaryWarps,
         ReviewEdit.EnterManualRefinement,
         ReviewEdit.SetCoronalLevel,
         ReviewEdit.SetAtlasPlaneTilt,
@@ -57,6 +62,7 @@ public sealed interface ReviewEdit permits
         ReviewEdit.ClearStructureWarpControlGroup,
         ReviewEdit.AddManualWarpControl,
         ReviewEdit.MoveManualWarpControlAndInstall,
+        ReviewEdit.MoveManualWarpControlsAndInstall,
         ReviewEdit.SetManualSidePlacement,
         ReviewEdit.ResetManualWarpSide,
         ReviewEdit.ClearHemisphereWarp,
@@ -70,6 +76,77 @@ public sealed interface ReviewEdit permits
         ReviewEdit.ResetToProposalAndInstallManualWarp,
         ReviewEdit.ResetToInitialPlacement,
         ReviewEdit.ResetToProposal {
+
+    /** A fresh, undoable upper/lower placement on the selected atlas plane. */
+    record FitStackedSection(ManualWarpPrecondition precondition, StackedPieceTransform2D placement)
+            implements ReviewEdit {
+        public FitStackedSection {
+            Objects.requireNonNull(precondition, "precondition");
+            Objects.requireNonNull(placement, "placement");
+        }
+        @Override public ReviewOperation operation() { return ReviewOperation.APPLY_SETUP_OUTLINE_FIT; }
+        @Override public String description() { return "Fit upper and lower tissue pieces · " + placement.contentSha256(); }
+        @Override public AlignmentReviewContent apply(AlignmentReviewContent current, AlignmentReviewBasis basis) {
+            precondition.requireMatches(current, basis);
+            if (current.reviewSectionMode() != ReviewSectionMode.FULL || !current.orientation().confirmed()
+                    || !current.manualSidePlacement().isIdentity() || current.outlineWarp().isPresent()
+                    || current.localWarp().isPresent() || current.hemisphereWarp().isPresent()
+                    || current.reviewedTissueSupport().isEmpty()) {
+                throw new IllegalArgumentException("Two-piece fitting requires a bilateral section with a visible outline");
+            }
+            if (!new TissueGeometryClassifier().supportsStackedBilateralLevel(
+                    current.reviewedTissueSupport().orElseThrow().supportMask())) {
+                throw new IllegalArgumentException("Both pieces must span the left and right sides of the section");
+            }
+            return new AlignmentReviewContent(current.coronalLevel(), current.atlasPlaneTilt(),
+                    current.workflowMode() == ReviewWorkflowMode.AUTOMATIC_REVIEW
+                            ? ReviewWorkflowMode.MANUAL_REFINEMENT : current.workflowMode(),
+                    current.orientation(), ObservedAnatomicalHemisphere.BOTH, current.reviewSectionMode(),
+                    current.manualSidePlacement(), current.manualPreviewAdjustment(),
+                    Optional.of(placement), false, AlignmentReviewContent.identityPreviewAdjustment(), Optional.empty(),
+                    current.landmarks(), Optional.empty(), current.reviewedTissueSupport(),
+                    true, current.halfAtlasCoverage(), current.setupPlacementMode());
+        }
+    }
+
+    /** One atomic coarse fit; source image, plane, reflection and independent ROIs stay fixed. */
+    record ApplySetupOutlineFit(
+            ManualWarpPrecondition precondition,
+            AffineTransform2D previewCorrection,
+            ManualSidePlacement2D sidePlacement,
+            String inputHash) implements ReviewEdit {
+        public ApplySetupOutlineFit {
+            precondition = Objects.requireNonNull(precondition, "precondition");
+            previewCorrection = Objects.requireNonNull(previewCorrection, "previewCorrection");
+            sidePlacement = Objects.requireNonNull(sidePlacement, "sidePlacement");
+            inputHash = requireSha256(inputHash, "inputHash");
+            if (previewCorrection.sourceSpace() != CoordinateSpace2D.PREVIEW_PIXEL
+                    || previewCorrection.destinationSpace() != CoordinateSpace2D.PREVIEW_PIXEL
+                    || previewCorrection.determinant() <= 0) {
+                throw new IllegalArgumentException("Setup fit must preserve the confirmed orientation");
+            }
+            previewCorrection.inverse();
+        }
+        @Override public ReviewOperation operation() { return ReviewOperation.APPLY_SETUP_OUTLINE_FIT; }
+        @Override public String description() {
+            return "Auto-fit atlas to reviewed section outline; full affine placement; inputSha256="
+                    + inputHash + "; manual geometry, automatic evidence unchanged";
+        }
+        @Override public AlignmentReviewContent apply(
+                final AlignmentReviewContent current, final AlignmentReviewBasis basis) {
+            precondition.requireMatches(current, basis);
+            if (current.hemisphereWarp().isPresent() || current.localWarp().isPresent()
+                    || current.outlineWarp().isPresent()) {
+                throw new IllegalArgumentException("Undo or clear the warp before Auto-fit to section");
+            }
+            if (current.reviewSectionMode() != ReviewSectionMode.DISJOINED
+                    && !sidePlacement.equals(current.manualSidePlacement())) {
+                throw new IllegalArgumentException("Joined Setup fitting cannot move halves independently");
+            }
+            return withManualSidePlacement(withPreviewCorrection(current, previewCorrection),
+                    sidePlacement, Optional.empty()).withSetupPlacementMode(SetupPlacementMode.AUTOMATIC);
+        }
+    }
 
     ReviewOperation operation();
 
@@ -103,7 +180,7 @@ public sealed interface ReviewEdit permits
                     current.hemisphereWarp(), current.landmarks(),
                     current.localWarp(), current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    current.halfAtlasCoverage());
+                    current.halfAtlasCoverage(), current.setupPlacementMode());
         }
     }
 
@@ -241,7 +318,7 @@ public sealed interface ReviewEdit permits
                     current.postOutlinePreviewAdjustment(),
                     current.hemisphereWarp(), current.landmarks(), current.localWarp(),
                     current.reviewedTissueSupport(), current.tissueClippingEnabled(),
-                    current.halfAtlasCoverage());
+                    current.halfAtlasCoverage(), current.setupPlacementMode());
         }
     }
 
@@ -476,7 +553,7 @@ public sealed interface ReviewEdit permits
                     current.landmarks(), Optional.empty(),
                     current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
             final AffineTransform2D shared = AlignmentReviewState
                     .preOutlineTransform(basis, updated)
                     .andThen(updated.postOutlinePreviewAdjustment());
@@ -535,7 +612,7 @@ public sealed interface ReviewEdit permits
                             : Optional.empty(), current.landmarks(),
                     Optional.empty(), current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
     }
 
@@ -588,7 +665,7 @@ public sealed interface ReviewEdit permits
                             : Optional.empty(), current.landmarks(),
                     Optional.empty(), current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
     }
 
@@ -826,7 +903,7 @@ public sealed interface ReviewEdit permits
                     Optional.empty(), current.landmarks(), Optional.empty(),
                     current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
     }
 
@@ -983,7 +1060,7 @@ public sealed interface ReviewEdit permits
                     Optional.empty(), current.landmarks(), Optional.empty(),
                     current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
     }
 
@@ -1019,10 +1096,7 @@ public sealed interface ReviewEdit permits
                     current.atlasPlaneTilt(),
                     current.workflowMode(),
                     orientation,
-                    hemisphereForOrientation(
-                            current.observedHemisphere(),
-                            orientation,
-                            geometry),
+                    reviewedHemisphereForOrientation(current, orientation, geometry),
                     current.reviewSectionMode(),
                     ManualSidePlacement2D.identity(),
                     current.manualPreviewAdjustment(),
@@ -1032,7 +1106,7 @@ public sealed interface ReviewEdit permits
                     Optional.empty(), current.landmarks(), Optional.empty(),
                     current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
     }
 
@@ -1087,7 +1161,7 @@ public sealed interface ReviewEdit permits
                     current.hemisphereWarp(), current.landmarks(),
                     current.localWarp(), current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
     }
 
@@ -1136,7 +1210,7 @@ public sealed interface ReviewEdit permits
                     current.reviewedTissueSupport(),
                     current.reviewedTissueSupport().isPresent()
                             && mode.clipsToTissueByDefault(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
     }
 
@@ -1189,7 +1263,7 @@ public sealed interface ReviewEdit permits
                     current.postOutlinePreviewAdjustment(),
                     current.hemisphereWarp(), current.landmarks(),
                     current.localWarp(), current.reviewedTissueSupport(),
-                    current.tissueClippingEnabled(), coverage);
+                    current.tissueClippingEnabled(), coverage, current.setupPlacementMode());
         }
     }
 
@@ -1571,10 +1645,9 @@ public sealed interface ReviewEdit permits
         public AlignmentReviewContent apply(
                 final AlignmentReviewContent current,
                 final AlignmentReviewBasis basis) {
-            if (current.outlineWarp().orElse(null)
-                    instanceof BoundaryAuthoritativeTransform2D) {
+            if (current.outerBorderLocked()) {
                 throw new IllegalArgumentException(
-                        "The finished tissue outline is authoritative; global landmark-similarity fitting is disabled");
+                        "Outer border locked. Undo or clear the warp in Setup before global landmark fitting.");
             }
             if (!current.activeAnatomicalFitLandmarks().isEmpty()) {
                 throw new IllegalArgumentException(
@@ -1620,6 +1693,10 @@ public sealed interface ReviewEdit permits
         public AlignmentReviewContent apply(
                 final AlignmentReviewContent current,
                 final AlignmentReviewBasis basis) {
+            if (current.outerBorderLocked()) {
+                throw new IllegalArgumentException(
+                        "Outer border locked. Undo or clear the warp in Setup before global landmark fitting.");
+            }
             if (!current.activeAnatomicalFitLandmarks().isEmpty()) {
                 throw new IllegalArgumentException(
                         "Typed anatomical handles are reserved for hemisphere-local refinement");
@@ -1661,10 +1738,9 @@ public sealed interface ReviewEdit permits
         public AlignmentReviewContent apply(
                 final AlignmentReviewContent current,
                 final AlignmentReviewBasis basis) {
-            if (current.outlineWarp().orElse(null)
-                    instanceof BoundaryAuthoritativeTransform2D) {
+            if (current.outerBorderLocked()) {
                 throw new IllegalArgumentException(
-                        "The finished tissue outline permits only boundary-pinned side-mesh refinement; generic ConstrainedLocalWarp2D fitting is disabled");
+                        "Outer border locked. Use Interior dots to refine inside the retained boundary.");
             }
             if (!current.activeAnatomicalFitLandmarks().isEmpty()) {
                 throw new IllegalArgumentException(
@@ -1701,7 +1777,7 @@ public sealed interface ReviewEdit permits
                     Optional.empty(), current.landmarks(),
                     java.util.Optional.of(warp), current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    current.halfAtlasCoverage());
+                    current.halfAtlasCoverage(), current.setupPlacementMode());
         }
     }
 
@@ -1826,7 +1902,7 @@ public sealed interface ReviewEdit permits
                     Optional.of(warp), movedContent.landmarks(),
                     Optional.empty(), movedContent.reviewedTissueSupport(),
                     movedContent.tissueClippingEnabled(),
-                    movedContent.halfAtlasCoverage());
+                    movedContent.halfAtlasCoverage(), current.setupPlacementMode());
         }
     }
 
@@ -2107,6 +2183,27 @@ public sealed interface ReviewEdit permits
      * The already audited field remains the sole side-local warp slot; these
      * pairs are manual geometry and never landmark or confidence evidence.
      */
+    record ApplyManualBoundaryWarps(List<ApplyManualBoundaryWarp> sides) implements ReviewEdit {
+        public ApplyManualBoundaryWarps {
+            sides = List.copyOf(sides);
+            if (sides.isEmpty() || sides.size() > 2
+                    || sides.stream().map(ApplyManualBoundaryWarp::atlasSide).distinct().count() != sides.size()) {
+                throw new IllegalArgumentException("Automatic Border requires one fit per supported side");
+            }
+        }
+        @Override public ReviewOperation operation() { return ReviewOperation.APPLY_MANUAL_BOUNDARY_WARP; }
+        @Override public String description() {
+            return "Snap and warp to tissue border; " + sides.stream()
+                    .map(ApplyManualBoundaryWarp::description).collect(java.util.stream.Collectors.joining("; "));
+        }
+        @Override public AlignmentReviewContent apply(final AlignmentReviewContent current,
+                final AlignmentReviewBasis basis) {
+            var staged = current;
+            for (final var side : sides) staged = side.apply(staged, basis);
+            return staged;
+        }
+    }
+
     record ApplyManualBoundaryWarp(
             ManualHemisphereWarp2D.AtlasSide atlasSide,
             String groupId,
@@ -2173,6 +2270,22 @@ public sealed interface ReviewEdit permits
                                     || !control.groupId().equals(groupId))
                             .toList()));
             expected.addAll(replacement);
+            for (var requested : replacement) {
+                final var installed =
+                        validatedWarp.controls().stream()
+                                .filter(c -> c.id().equals(requested.id()))
+                                .findFirst()
+                                .orElseThrow();
+                if (!installed.targetPoint().equals(requested.targetPoint())
+                        || !validatedWarp
+                                        .constraints()
+                                        .releasedBorderControlIds()
+                                        .contains(requested.id())
+                                && !validatedWarp.anchored(requested.id())) {
+                    throw new IllegalArgumentException(
+                            "Included border points must remain anchored at their requested targets");
+                }
+            }
             requireInstalledControlSet(expected, validatedWarp);
             return withHemisphereWarp(current, Optional.of(validatedWarp));
         }
@@ -2231,6 +2344,45 @@ public sealed interface ReviewEdit permits
      * Moves one tissue endpoint and installs the corresponding prevalidated
      * mesh in the same immutable review revision.
      */
+    record MoveManualWarpControlsAndInstall(java.util.Map<String, Point2D> requestedTargets,
+            ManualWarpPrecondition precondition, ManualHemisphereWarp2D validatedWarp) implements ReviewEdit {
+        public MoveManualWarpControlsAndInstall {
+            requestedTargets = java.util.Map.copyOf(requestedTargets);
+            Objects.requireNonNull(precondition, "precondition");
+            Objects.requireNonNull(validatedWarp, "validatedWarp");
+            if (requestedTargets.isEmpty()) throw new IllegalArgumentException("Select points to move");
+        }
+        @Override public ReviewOperation operation() { return ReviewOperation.REPLACE_ALL_MANUAL_WARP_CONTROLS; }
+        @Override public String description() { return "Move " + requestedTargets.size() + " selected Interior dots together"; }
+        @Override public AlignmentReviewContent apply(AlignmentReviewContent current, AlignmentReviewBasis basis) {
+            precondition.requireMatches(current, basis);
+            final var prior = current.hemisphereWarp().orElseThrow();
+            final var found = new java.util.HashSet<String>();
+            final var expected = new ArrayList<ManualWarpControl>();
+            for (var control : prior.controls()) {
+                final var target = requestedTargets.get(control.id());
+                if (target == null) {
+                    // Free handles follow the field. Existing authored pins must stay anchored.
+                    if (prior.anchored(control.id()) && !validatedWarp.anchored(control.id()))
+                        throw new IllegalArgumentException("An unselected authored point cannot be released");
+                    expected.add(control);
+                    continue;
+                }
+                if (control.origin() != ManualWarpControlOrigin.REGULAR_INTERIOR_GRID
+                        && control.origin() != ManualWarpControlOrigin.USER_PLACED_INTERIOR)
+                    throw new IllegalArgumentException("Select Interior dots only");
+                if (!validatedWarp.anchored(control.id()))
+                    throw new IllegalArgumentException("Moved points must reach their assigned destinations");
+                found.add(control.id());
+                expected.add(new ManualWarpControl(control.id(), control.atlasSide(), control.origin(),
+                        control.groupId(), control.structureAcronym(), control.sourcePoint(), target));
+            }
+            if (!found.equals(requestedTargets.keySet())) throw new IllegalArgumentException("Selected point identities changed");
+            requireInstalledControlSet(expected, validatedWarp);
+            return withHemisphereWarp(current, Optional.of(validatedWarp));
+        }
+    }
+
     record MoveManualWarpControlAndInstall(
             String controlId,
             Point2D targetPoint,
@@ -2280,6 +2432,10 @@ public sealed interface ReviewEdit permits
                 throw new IllegalArgumentException(
                         "Unknown manual-warp control: " + controlId);
             }
+            if (!validatedWarp.anchored(controlId)) {
+                throw new IllegalArgumentException(
+                        "An explicitly moved control must remain anchored at its requested target");
+            }
             requireInstalledControlSet(expected, validatedWarp);
             return withHemisphereWarp(current, Optional.of(validatedWarp));
         }
@@ -2320,8 +2476,8 @@ public sealed interface ReviewEdit permits
                 throw new IllegalArgumentException(
                         "Clear warp or Undo local changes before resizing an atlas half");
             }
-            final ManualSidePlacement2D expected = current
-                    .manualSidePlacement().withTransform(atlasSide,
+            final ManualSidePlacement2D expected = (current.setupPlacementMode().flexibleAffine()
+                    ? current.manualSidePlacement().withFlexibleAffine() : current.manualSidePlacement()).withTransform(atlasSide,
                             placement.transform(atlasSide));
             if (!expected.equals(placement)) {
                 throw new IllegalArgumentException(
@@ -2337,10 +2493,11 @@ public sealed interface ReviewEdit permits
             final AffineTransform2D shared = AlignmentReviewState
                     .preOutlineTransform(basis, updated)
                     .andThen(updated.postOutlinePreviewAdjustment());
-            AlignmentReviewState.requirePreservedAtlasAxisShear(
-                    shared,
-                    shared.andThen(placement.transform(atlasSide)),
-                    "Disjoined " + atlasSide + " placement");
+            if (!current.setupPlacementMode().flexibleAffine()) {
+                AlignmentReviewState.requirePreservedAtlasAxisShear(
+                        shared, shared.andThen(placement.transform(atlasSide)),
+                        "Disjoined " + atlasSide + " placement");
+            }
             return updated;
         }
     }
@@ -2435,7 +2592,7 @@ public sealed interface ReviewEdit permits
                     current.landmarks(), Optional.empty(),
                     current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    current.halfAtlasCoverage());
+                    current.halfAtlasCoverage(), current.setupPlacementMode());
         }
     }
 
@@ -2470,7 +2627,7 @@ public sealed interface ReviewEdit permits
                     current.hemisphereWarp(), current.landmarks(),
                     java.util.Optional.empty(), current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    current.halfAtlasCoverage());
+                    current.halfAtlasCoverage(), current.setupPlacementMode());
         }
     }
 
@@ -2516,7 +2673,7 @@ public sealed interface ReviewEdit permits
                         "Reviewed tissue support does not match the active preview");
             }
             return withReviewedTissueSupport(
-                    current, Optional.of(support), clippingEnabled);
+                    current, basis, Optional.of(support), clippingEnabled);
         }
     }
 
@@ -2552,7 +2709,7 @@ public sealed interface ReviewEdit permits
                         "Reviewed tissue support does not match the active preview");
             }
             return withReviewedTissueSupport(
-                    current, Optional.of(support),
+                    current, basis, Optional.of(support),
                     current.tissueClippingEnabled());
         }
     }
@@ -2585,7 +2742,7 @@ public sealed interface ReviewEdit permits
                     .orElseThrow(() -> new IllegalArgumentException(
                             "No reviewed tissue support is active"));
             return withReviewedTissueSupport(
-                    current,
+                    current, basis,
                     Optional.of(support.moveControl(controlId, destination)),
                     current.tissueClippingEnabled());
         }
@@ -2634,7 +2791,7 @@ public sealed interface ReviewEdit permits
                     .orElseThrow(() -> new IllegalArgumentException(
                             "No reviewed tissue support is active"));
             return withReviewedTissueSupport(
-                    current,
+                    current, basis,
                     Optional.of(support.insertControl(
                             componentIndex, afterVertexIndex, controlId, point)),
                     current.tissueClippingEnabled());
@@ -2667,7 +2824,7 @@ public sealed interface ReviewEdit permits
                     .orElseThrow(() -> new IllegalArgumentException(
                             "No reviewed tissue support is active"));
             return withReviewedTissueSupport(
-                    current,
+                    current, basis,
                     Optional.of(support.deleteControl(controlId)),
                     current.tissueClippingEnabled());
         }
@@ -2696,7 +2853,7 @@ public sealed interface ReviewEdit permits
                         "Tissue clipping requires a reviewed tissue support");
             }
             return withReviewedTissueSupport(
-                    current, current.reviewedTissueSupport(), enabled,
+                    current, basis, current.reviewedTissueSupport(), enabled,
                     current.halfAtlasCoverage());
         }
     }
@@ -2802,15 +2959,29 @@ public sealed interface ReviewEdit permits
     private static void requireInstalledControlSet(
             final List<ManualWarpControl> expected,
             final ManualHemisphereWarp2D installed) {
-        final java.util.Set<ManualWarpControl> expectedSet =
-                java.util.Set.copyOf(expected);
-        final java.util.Set<ManualWarpControl> installedSet =
-                java.util.Set.copyOf(installed.controls());
-        if (expectedSet.size() != expected.size()
-                || installedSet.size() != installed.controls().size()
-                || !expectedSet.equals(installedSet)) {
+        if (expected.size() != installed.controls().size())
+            throw new IllegalArgumentException("Validated control count differs from request");
+        final java.util.Set<String> ids = new java.util.HashSet<>();
+        for (var requested : expected) {
+            final var actual =
+                    installed.controls().stream()
+                            .filter(c -> c.id().equals(requested.id()))
+                            .findFirst()
+                            .orElseThrow();
+            if (!ids.add(requested.id())
+                    || actual.atlasSide() != requested.atlasSide()
+                    || actual.origin() != requested.origin()
+                || !actual.groupId().equals(requested.groupId())
+                    || !actual.structureAcronym().equals(requested.structureAcronym())
+                    || !actual.sourcePoint().equals(requested.sourcePoint())
+                    || installed.anchored(actual.id())
+                            && Math.hypot(
+                                            actual.targetPoint().x() - requested.targetPoint().x(),
+                                            actual.targetPoint().y() - requested.targetPoint().y())
+                                    > 1e-6) {
             throw new IllegalArgumentException(
-                    "Validated manual field does not exactly match the requested immutable controls");
+                        "Validated field does not match the requested constraints");
+            }
         }
     }
 
@@ -2911,6 +3082,18 @@ public sealed interface ReviewEdit permits
                 current.manualSidePlacement(), warp);
     }
 
+    private static ObservedAnatomicalHemisphere reviewedHemisphereForOrientation(
+            final AlignmentReviewContent current, final AtlasOrientation orientation,
+            final SectionGeometry geometry) {
+        final boolean detectedHalf = geometry == SectionGeometry.IMAGE_LEFT_HALF
+                || geometry == SectionGeometry.IMAGE_RIGHT_HALF;
+        if (current.reviewSectionMode() == ReviewSectionMode.HALF && !detectedHalf)
+            return orientation.confirmed() ? current.observedHemisphere() : ObservedAnatomicalHemisphere.UNSURE;
+        if (current.reviewSectionMode() != ReviewSectionMode.HALF && detectedHalf)
+            return ObservedAnatomicalHemisphere.BOTH;
+        return hemisphereForOrientation(current.observedHemisphere(), orientation, geometry);
+    }
+
     private static AlignmentReviewContent withManualSidePlacement(
             final AlignmentReviewContent current,
             final ManualSidePlacement2D placement,
@@ -2927,31 +3110,37 @@ public sealed interface ReviewEdit permits
                 current.landmarks(), Optional.empty(),
                 current.reviewedTissueSupport(),
                 current.tissueClippingEnabled(),
-                current.halfAtlasCoverage());
+                current.halfAtlasCoverage(), current.setupPlacementMode());
     }
 
     private static AlignmentReviewContent withReviewedTissueSupport(
             final AlignmentReviewContent current,
+            final AlignmentReviewBasis basis,
             final Optional<ReviewedTissueSupport> support,
             final boolean clippingEnabled) {
-        return withReviewedTissueSupport(current, support, clippingEnabled,
+        return withReviewedTissueSupport(current, basis, support, clippingEnabled,
                 HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
     }
 
     private static AlignmentReviewContent withReviewedTissueSupport(
             final AlignmentReviewContent current,
+            final AlignmentReviewBasis basis,
             final Optional<ReviewedTissueSupport> support,
             final boolean clippingEnabled,
             final HalfAtlasCoverage coverage) {
+        boolean refitPieces = current.hasStackedPieceFit() && !current.reviewedTissueSupport().equals(support);
+        ObservedAnatomicalHemisphere observed = refitPieces && basis.proposal().geometry().geometry()
+                == SectionGeometry.PARTIAL_OR_DAMAGED ? ObservedAnatomicalHemisphere.UNSURE : current.observedHemisphere();
         return new AlignmentReviewContent(
                 current.coronalLevel(), current.atlasPlaneTilt(),
                 current.workflowMode(), current.orientation(),
-                current.observedHemisphere(), current.reviewSectionMode(),
+                observed, current.reviewSectionMode(),
                 current.manualSidePlacement(), current.manualPreviewAdjustment(),
-                current.outlineWarp(), current.outlineAnchorsConfirmed(),
-                current.postOutlinePreviewAdjustment(), current.hemisphereWarp(),
-                current.landmarks(), current.localWarp(), support,
-                clippingEnabled, coverage);
+                refitPieces ? Optional.empty() : current.outlineWarp(), current.outlineAnchorsConfirmed(),
+                refitPieces ? AlignmentReviewContent.identityPreviewAdjustment() : current.postOutlinePreviewAdjustment(),
+                refitPieces ? Optional.empty() : current.hemisphereWarp(),
+                current.landmarks(), refitPieces ? Optional.empty() : current.localWarp(), support,
+                clippingEnabled, coverage, current.setupPlacementMode());
     }
 
     private static AlignmentReviewContent withPreviewCorrection(
@@ -2979,7 +3168,7 @@ public sealed interface ReviewEdit permits
                     Optional.empty(), current.landmarks(), Optional.empty(),
                     current.reviewedTissueSupport(),
                     current.tissueClippingEnabled(),
-                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                    HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
         }
         return new AlignmentReviewContent(
                 current.coronalLevel(),
@@ -2996,7 +3185,7 @@ public sealed interface ReviewEdit permits
                 Optional.empty(), current.landmarks(), Optional.empty(),
                 current.reviewedTissueSupport(),
                 current.tissueClippingEnabled(),
-                HalfAtlasCoverage.VISIBLE_SIDE_ONLY);
+                HalfAtlasCoverage.VISIBLE_SIDE_ONLY, current.setupPlacementMode());
     }
     private static AlignmentReviewContent withLandmarks(
             final AlignmentReviewContent current,
@@ -3013,10 +3202,11 @@ public sealed interface ReviewEdit permits
                 current.outlineWarp(),
                 current.outlineAnchorsConfirmed(),
                 current.postOutlinePreviewAdjustment(),
-                Optional.empty(), landmarks, Optional.empty(),
+                current.outerBorderLocked() ? current.hemisphereWarp() : Optional.empty(),
+                landmarks, Optional.empty(),
                 current.reviewedTissueSupport(),
                 current.tissueClippingEnabled(),
-                current.halfAtlasCoverage());
+                current.halfAtlasCoverage(), current.setupPlacementMode());
     }
 
     private static Point2D mapBeforeLocalWarp(

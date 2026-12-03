@@ -4,10 +4,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import org.atlasalign.application.AlignmentReviewState;
+import org.atlasalign.application.HalfFitSideSuggestion;
 import org.atlasalign.application.ReviewedTissueSupport;
 import org.atlasalign.application.manual.ManualHemisphereWarp2D;
 import org.atlasalign.core.BinaryMask;
 import org.atlasalign.core.Point2D;
+import org.atlasalign.atlas.AtlasCoronalPlane;
 
 /** Shared placed-atlas/tissue support decision for every local stage. */
 record PlacedAtlasSideSupport(
@@ -30,13 +32,20 @@ record PlacedAtlasSideSupport(
             final AlignmentReviewState state,
             final ManualHemisphereWarp2D.AtlasSide side,
             final int preferredCount) {
-        for (final int candidate : new int[]{24, 16, 12, 8, 6, 4}) {
+        return evaluate(state, side, preferredCount, null);
+    }
+
+    static PlacedAtlasSideSupport evaluate(final AlignmentReviewState state,
+            final ManualHemisphereWarp2D.AtlasSide side, final int preferredCount,
+            final AtlasCoronalPlane plane) {
+        for (final int candidate : java.util.stream.IntStream.of(
+                preferredCount, 48, 32, 24, 16, 12, 8, 6, 4).distinct().toArray()) {
             if (candidate > preferredCount) {
                 continue;
             }
             try {
                 return new PlacedAtlasSideSupport(side,
-                        interiorPoints(state, side, candidate));
+                        interiorPoints(state, side, candidate, plane));
             } catch (final IllegalArgumentException unsupported) {
                 // Try the next supported density.
             }
@@ -46,18 +55,24 @@ record PlacedAtlasSideSupport(
 
     static ManualHemisphereWarp2D.AtlasSide visibleHalfSide(
             final AlignmentReviewState state) {
-        return switch (state.content().observedHemisphere()) {
-            case LEFT -> ManualHemisphereWarp2D.AtlasSide.LEFT;
-            case RIGHT -> ManualHemisphereWarp2D.AtlasSide.RIGHT;
-            case BOTH, UNSURE -> throw new IllegalStateException(
-                    "Choose the visible anatomical left or right side for this Half section.");
-        };
+        return HalfFitSideSuggestion.atlasSideFor(
+                state.basis().proposal().geometry().geometry(),
+                state.content().orientation(),
+                state.content().observedHemisphere())
+                .orElseThrow(() -> new IllegalStateException(
+                        "Choose a supported visible side for this Half section."));
     }
 
     static List<Point2D> interiorPoints(
             final AlignmentReviewState state,
             final ManualHemisphereWarp2D.AtlasSide side,
             final int count) {
+        return interiorPoints(state, side, count, null);
+    }
+
+    private static List<Point2D> interiorPoints(final AlignmentReviewState state,
+            final ManualHemisphereWarp2D.AtlasSide side, final int count,
+            final AtlasCoronalPlane plane) {
         final ReviewedTissueSupport reviewed = state.content()
                 .reviewedTissueSupport().orElse(null);
         final BinaryMask mask = reviewed == null
@@ -74,6 +89,7 @@ record PlacedAtlasSideSupport(
                 final Point2D point = new Point2D(x, y);
                 if (mask.contains(x, y)
                         && containsPlacedAtlasSide(state, side, point)
+                        && (plane == null || containsAtlasInterior(state, side, point, plane))
                         && mask.contains(x - 1, y)
                         && mask.contains(x + 1, y)
                         && mask.contains(x, y - 1)
@@ -108,7 +124,10 @@ record PlacedAtlasSideSupport(
             }
             selected.add(Objects.requireNonNull(best));
         }
-        return List.copyOf(selected);
+        // Sampling is in the CURRENT tissue overlay. Controls store the input
+        // to the side field, so inserting a handle must not warp that point twice.
+        return selected.stream().map(point -> state.content().hemisphereWarp()
+                .map(warp -> warp.inverse(side, point)).orElse(point)).toList();
     }
 
     static boolean containsPlacedAtlasSide(
@@ -116,16 +135,7 @@ record PlacedAtlasSideSupport(
             final ManualHemisphereWarp2D.AtlasSide side,
             final Point2D previewPoint) {
         try {
-            final Point2D beforeSidePlacement = state.content()
-                    .manualSidePlacement().inverse(side, previewPoint);
-            final Point2D beforePostOutline = state.content()
-                    .postOutlinePreviewAdjustment().inverse()
-                    .apply(beforeSidePlacement);
-            final Point2D beforeOutline = state.content().outlineWarp()
-                    .map(warp -> warp.inverse(beforePostOutline))
-                    .orElse(beforePostOutline);
-            final Point2D atlas = state.preOutlineAtlasToPreview()
-                    .inverse().apply(beforeOutline);
+            final Point2D atlas = atlasPoint(state, side, previewPoint);
             final double width = state.basis().atlas().atlasPlaneWidth();
             final double height = state.basis().atlas().atlasPlaneHeight();
             final double middle = (width - 1.0) * 0.5;
@@ -139,6 +149,30 @@ record PlacedAtlasSideSupport(
         } catch (final RuntimeException unsafeInverse) {
             return false;
         }
+    }
+
+    static boolean containsAtlasInterior(final AlignmentReviewState state,
+            final ManualHemisphereWarp2D.AtlasSide side, final Point2D point,
+            final AtlasCoronalPlane plane) {
+        try {
+            final var atlas = atlasPoint(state, side, point);
+            final int x = (int) Math.floor(atlas.x()), y = (int) Math.floor(atlas.y());
+            return x > 0 && y > 0 && x + 1 < plane.width() && y + 1 < plane.height()
+                    && plane.annotationId(x, y) != 0 && plane.annotationId(x - 1, y) != 0
+                    && plane.annotationId(x + 1, y) != 0 && plane.annotationId(x, y - 1) != 0
+                    && plane.annotationId(x, y + 1) != 0;
+        } catch (RuntimeException unsafeInverse) { return false; }
+    }
+
+    private static Point2D atlasPoint(final AlignmentReviewState state,
+            final ManualHemisphereWarp2D.AtlasSide side, final Point2D previewPoint) {
+        final Point2D beforeWarp = state.content().hemisphereWarp()
+                .map(warp -> warp.inverse(side, previewPoint)).orElse(previewPoint);
+        final Point2D beforeSidePlacement = state.content().manualSidePlacement().inverse(side, beforeWarp);
+        final Point2D beforePostOutline = state.content().postOutlinePreviewAdjustment().inverse().apply(beforeSidePlacement);
+        final Point2D beforeOutline = state.content().outlineWarp()
+                .map(warp -> warp.inverse(beforePostOutline)).orElse(beforePostOutline);
+        return state.preOutlineAtlasToPreview().inverse().apply(beforeOutline);
     }
 
     private static double distance(

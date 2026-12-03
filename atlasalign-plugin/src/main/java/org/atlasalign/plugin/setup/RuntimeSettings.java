@@ -3,6 +3,7 @@ package org.atlasalign.plugin.setup;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.prefs.Preferences;
+import org.atlasalign.deepslice.AtlasAlignDeepSliceRuntime;
 
 /** Portable user settings shared by all review entry points. No installation-specific paths. */
 public final class RuntimeSettings {
@@ -33,6 +34,12 @@ public final class RuntimeSettings {
         return new Paths(resolve(ATLAS_CACHE, root.resolve("atlas/allen_mouse_25um")),
                 resolve(DEEPSLICE_RUNTIME, root.resolve("deepslice/runtime")),
                 resolve(DEEPSLICE_WORK, root.resolve("deepslice/work")));
+    }
+
+    public boolean suggestInitialLevelByDefault() {
+        final Paths configured = paths();
+        return AtlasAlignDeepSliceRuntime.suggestsLevelByDefault(
+                configured.deepSliceRuntime(), configured.deepSliceWork());
     }
 
     private Path resolve(final String key, final Path fallback) {

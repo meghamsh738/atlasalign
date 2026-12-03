@@ -124,6 +124,12 @@ public record ManualWarpPrecondition(
         update(digest, content.workflowMode().name());
         update(digest, content.manualPreviewAdjustment());
         update(digest, content.postOutlinePreviewAdjustment());
+        // Preserve historical hashes for v1/v2 content restored without refitting.
+        if (content.setupPlacementMode() != SetupPlacementMode.PRESERVED) {
+            update(digest, "setup-placement-v3");
+            update(digest, content.setupPlacementMode().name());
+        }
+        if (content.manualSidePlacement().flexibleAffine()) update(digest, "flexible-side-affine-v3");
         return HexFormat.of().formatHex(digest.digest());
     }
 

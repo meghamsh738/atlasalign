@@ -32,6 +32,25 @@ class SectionPreviewPanelTest {
         assertEquals(255, pixels.get(201, 101));
     }
 
+    @Test void selectedProposalShowsItsOwnPartOfTheDetectionImage() throws Exception {
+        final var source = new BatchInputFactory().wholeSlideSource(
+                new ImagePlus("slide", new ByteProcessor(100, 40)));
+        final var points = List.of(new org.atlasalign.core.Point2D(30, 10), new org.atlasalign.core.Point2D(50, 10),
+                new org.atlasalign.core.Point2D(50, 30), new org.atlasalign.core.Point2D(30, 30));
+        final var proposal = new SlideSectionProposal("p1", source.id(), "Middle section", points,
+                SlideSectionProposal.Origin.MANUAL, -1, 0, 0, 0, 0, null);
+        final var slide = new java.awt.image.BufferedImage(50, 20, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        slide.setRGB(15, 5, 0x114477);
+        final var panel = new SectionPreviewPanel();
+        javax.swing.SwingUtilities.invokeAndWait(() -> panel.showProposal(source, proposal, 1, slide));
+        final var field = SectionPreviewPanel.class.getDeclaredField("image");
+        field.setAccessible(true);
+        final var crop = (java.awt.image.BufferedImage) field.get(panel);
+        assertEquals(10, crop.getWidth());
+        assertEquals(10, crop.getHeight());
+        assertEquals(0x114477, crop.getRGB(0, 0) & 0xffffff);
+    }
+
     @Test void rapidSelectionPublishesOnlyLatestPreview() throws Exception {
         final var pixels = new ByteProcessor(40, 20);
         for (int y = 0; y < 20; y++) for (int x = 0; x < 40; x++) {

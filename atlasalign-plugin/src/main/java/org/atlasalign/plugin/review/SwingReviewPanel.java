@@ -57,7 +57,10 @@ import org.atlasalign.application.AllenCoronalLevel;
 import org.atlasalign.application.AtlasOrientation;
 import org.atlasalign.application.AtlasPlaneTilt;
 import org.atlasalign.application.ConfidenceEvidence;
+import org.atlasalign.application.AlignmentReviewBasis;
 import org.atlasalign.application.InitialPlaneProposal;
+import org.atlasalign.application.InitialPlaneSource;
+import org.atlasalign.application.HalfFitSideSuggestion;
 import org.atlasalign.application.LandmarkPair;
 import org.atlasalign.application.LandmarkRole;
 import org.atlasalign.application.HalfAtlasCoverage;
@@ -70,7 +73,9 @@ import org.atlasalign.application.manual.BoundaryFitAnchor;
 import org.atlasalign.application.manual.BoundaryFitMatch;
 import org.atlasalign.application.manual.BoundaryFitModel;
 import org.atlasalign.application.manual.BoundaryWarpSolver;
+import org.atlasalign.application.manual.ManualWarpValidationPolicy;
 import org.atlasalign.application.manual.ManualWarpSafetyReport;
+import org.atlasalign.application.manual.ManualWarpControlOrigin;
 import org.atlasalign.application.roi.ReviewerRoiSession;
 import org.atlasalign.application.roi.ReviewerRoiSide;
 import org.atlasalign.core.Point2D;
@@ -99,6 +104,12 @@ public final class SwingReviewPanel extends JPanel
     private final PreviewMapping manualRoiMapping;
     private final ReviewerRoiSession manualRoiSession;
     private final ManualRoiEditorPanel manualRoiEditor;
+    private final ManualRegionPickerPanel manualRegionPicker;
+    private final JPanel manualRegionContents = new ViewportWidthPanel();
+    private final JPanel manualRegionToolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 5, 2));
+    private final JPanel fixedFooter = new JPanel(new BorderLayout(0, 2));
+    private final JPanel canvasFooter = new JPanel(new BorderLayout());
+    private boolean manualRegionMode;
     private final javax.swing.Timer planeSliderTimer = new javax.swing.Timer(100,
             event -> flushPlaneSliders());
     private final JSlider levelSlider = new JSlider(
@@ -107,12 +118,21 @@ public final class SwingReviewPanel extends JPanel
             AllenCoronalLevel.PLANE_COUNT - 1,
             AllenCoronalLevel.PLANE_COUNT / 2);
     private final JLabel levelLabel = new JLabel();
-    private final JLabel tiltLabel = new JLabel();
-    private final JLabel horizontalTiltLabel = new JLabel();
+    private final JLabel tiltLabel = new JLabel("Left–right cutting tilt (°)");
+    private final JLabel horizontalTiltLabel = new JLabel("Top–bottom cutting tilt (°)");
     private final JSlider sagittalTiltSlider = new JSlider(
             -45, 45, 0);
     private final JSlider horizontalTiltSlider = new JSlider(
             -45, 45, 0);
+    private final JSpinner leftRightTiltValue = new JSpinner(new SpinnerNumberModel(0.0, -45.0, 45.0, 0.1));
+    private final JSpinner topBottomTiltValue = new JSpinner(new SpinnerNumberModel(0.0, -45.0, 45.0, 0.1));
+    private final CuttingPlaneDiagram cuttingPlaneDiagram = new CuttingPlaneDiagram();
+    private final JToggleButton cuttingPlaneHelp = new JToggleButton("Check cutting plane");
+    private final JButton returnToCci = new JButton("Return to CCI");
+    private final JPanel analysisReturnRail = compactToolbarRow();
+    private JPanel cuttingPlaneGuide;
+    private Runnable cuttingPlaneReturn;
+    private ReviewWorkflowStage beforePlaneCheck;
     private final JLabel initialProposal = new JLabel();
     private final JLabel automaticGuidance = new JLabel();
     private final JLabel previewContrast = new JLabel();
@@ -133,6 +153,7 @@ public final class SwingReviewPanel extends JPanel
             new JRadioButton("Right");
     private final JRadioButton hemisphereUnsure =
             new JRadioButton("Unsure");
+    private final JLabel halfFitSideSuggestion = wrappedLabel("", 260);
     private final JButton undo = new JButton("Undo");
     private final JButton redo = new JButton("Redo");
     private final JButton reset = new JButton("Reset proposal");
@@ -197,8 +218,6 @@ public final class SwingReviewPanel extends JPanel
             "Set N on structure");
     private final JButton clearSelectedStructure = new JButton(
             "Clear selected structure");
-    private final JButton seedAtlasRightHandles = new JButton(
-            "Set N across side");
     private final JSpinner hemisphereHandleCount = new JSpinner(
             new SpinnerNumberModel(6, 4, 12, 1));
     private final JCheckBox advancedHemisphereDensity = new JCheckBox(
@@ -207,12 +226,23 @@ public final class SwingReviewPanel extends JPanel
             "Active atlas left", true);
     private final JRadioButton activeAtlasRight = new JRadioButton(
             "Active atlas right");
-    private final JButton applyInteriorStage = new JButton("Apply & continue to ROIs");
+    private final JButton applyInteriorStage = new JButton("Continue to ROIs");
     private final JButton addInteriorPoint = new JButton(
-            "Add one interior point");
+            "Add dot");
+    private final JButton cancelInteriorCalculation = new JButton(
+            "Cancel calculation");
     private final JButton skipInteriorStage = new JButton(
             "Skip Interior — keep current warp");
-    private final JButton resetWarpSide = new JButton("Reset active side");
+    private final JButton pinInteriorPoint = new JButton("Pin selected point");
+    private final JButton releaseInteriorPoint = new JButton("Release selected point");
+    private final JToggleButton advancedInteriorDisclosure =
+            new JToggleButton("Advanced…");
+    private final JComboBox<Integer> interiorDotDensity =
+            new JComboBox<>(new Integer[]{4, 6, 8, 12, 16, 24, 32, 48, 64});
+    private final JLabel interiorDotStatus = new JLabel();
+    private final JLabel interiorActionStatus = new JLabel(" ");
+    private final JButton updateInteriorDots = new JButton(
+            "Update dots both sides");
     private final JComboBox<Integer> structureControlDensity =
             new JComboBox<>(new Integer[]{4, 6, 8, 12, 16, 24, 32, 48, 64});
     private final JSlider structureRoiSize = new JSlider(75, 300, 100);
@@ -235,22 +265,26 @@ public final class SwingReviewPanel extends JPanel
             "Preview exported ROI");
     private final JLabel structureAdjustmentStatus = new JLabel(
             "Set points to begin a Structure draft");
-    private final JComboBox<Integer> gridControlDensity =
-            new JComboBox<>(new Integer[]{4, 6, 8, 12, 16, 24, 32, 48, 64});
     private final JComboBox<Integer> boundaryControlDensity =
             new JComboBox<>(new Integer[]{4, 6, 8, 12, 16, 24, 36, 48});
     private final JComboBox<ReviewSectionMode> sectionMode =
             new JComboBox<>(ReviewSectionMode.values());
     private final JButton resuggestBoundary = new JButton(
-            "Re-suggest crop");
+            "Suggest outline");
     private final JButton drawTissueCrop = new JButton(
-            "Draw crop polygon");
+            "Draw section outline");
     private final JButton finishTissueCrop = new JButton(
-            "Finish polygon");
+            "Finish outline");
     private final JButton cancelTissueCropDraw = new JButton(
             "Cancel drawing");
-    private final JLabel tissueCropDrawStatus = new JLabel(
-            "Automatic contrast or reviewer polygon");
+    private final JLabel tissueCropDrawStatus = new JLabel("Outline guides alignment; ROIs define exports.");
+    private final JButton editSectionOutline = new JButton("Edit outline");
+    private final JButton undoSectionOutline = new JButton("Undo stroke");
+    private final JComboBox<String> sectionOutlineMode = new JComboBox<>(new String[]{"Polygon", "Freehand"});
+    private final java.util.EnumMap<ReviewWorkflowStage, java.util.Set<String>> stageDotSelections =
+            new java.util.EnumMap<>(ReviewWorkflowStage.class);
+    private final java.util.EnumMap<ReviewWorkflowStage, Boolean> stageSelectionModes =
+            new java.util.EnumMap<>(ReviewWorkflowStage.class);
     private final JButton suggestBoundaryFit = new JButton(
             "Start matching");
     private final JButton restartBoundaryFit = new JButton(
@@ -268,23 +302,31 @@ public final class SwingReviewPanel extends JPanel
     private final JLabel boundaryFitStatus = new JLabel(
             "Ready for guided matching");
     private final JButton suggestBoundaryWarpPairs = new JButton(
-            "Prepare border points");
+            "Edit border points");
     private final JButton resuggestBoundaryWarpPairs = new JButton(
-            "Re-suggest 24 border points");
+            "Snap & apply now");
+    private final JButton resetBoundaryWarpRequestedMoves = new JButton(
+            "Reset pending point moves");
     private final JButton skipBoundaryWarpStage = new JButton(
-            "Skip Border — keep current warp");
+            "Skip changes & continue");
     private final JButton calculateBoundaryWarp = new JButton(
-            "Calculate border preview");
-    private final JButton applyBoundaryWarp = new JButton("Apply border");
-    private final JButton cancelBoundaryWarp = new JButton("Cancel");
+            "Preview warp");
+    private final JButton applyBoundaryWarp = new JButton("Apply warp");
+    private final JButton cancelBoundaryWarp = new JButton("Discard border draft");
+    private final JButton stopBoundaryWarp = new JButton("Stop calculation");
     private final JButton includeBoundaryWarpMatch = new JButton(
-            "Ignore selected");
+            "Ignore damaged edge");
+    private final JButton restoreBoundaryWarpMatches = new JButton("Include selected points");
+    private final JButton previousBorderDraft = new JButton("Previous border draft…");
+    private final JLabel boundarySelectionCount = wrappedLabel("No points selected");
     private final JButton removeBoundaryWarpMatch = new JButton(
-            "Delete from draft");
+            "Remove selected points");
     private final JCheckBox includeOppositeHalfRemnant = new JCheckBox(
             "Include opposite-side remnant");
     private final JLabel boundaryWarpStatus = new JLabel(
             "Shift-click atlas border, then tissue border");
+    private final JLabel boundaryWarpLeftStatus = new JLabel("Atlas left: no Border edits");
+    private final JLabel boundaryWarpRightStatus = new JLabel("Atlas right: no Border edits");
     private final JTextField setupOtherGuideQuery = new JTextField(8);
     private final JButton selectSetupOtherGuide = new JButton("Find");
     private final JTextField otherGuideAcronym = new JTextField(8);
@@ -306,19 +348,45 @@ public final class SwingReviewPanel extends JPanel
     private final JButton toolbarRedo = new JButton("Atlas Redo");
     private final JButton toolbarReset = new JButton("Atlas Reset");
     private final JButton makeAtlasUpright = new JButton("Make upright");
+    private final JButton autoFitSection = new JButton("Auto-fit to section");
+    private final JButton cancelSetupFit = new JButton("Cancel fit");
+    private final JLabel setupFitStatus = wrappedLabel("");
+    private final JLabel setupPlaneOrigin = wrappedLabel("");
     private final JButton toolbarClearWarp = new JButton("Clear warp");
     private final JButton allSections = new JButton("All sections");
     private Runnable returnToSectionsAction;
+    private final JPanel sectionNavigation = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 2));
+    private final JPanel batchRegionTargets = new JPanel(new BorderLayout(4, 2));
     private AtlasGuideBrowser setupAtlasBrowser;
+    private AtlasGuideBrowser roiAtlasBrowser;
+    private org.atlasalign.atlas.AtlasCoronalPlane browserPresencePlane;
+    private long browserPresenceGeneration;
+    private boolean synchronizingBrowserPreferences;
+    private final JPanel alignStepRail = compactToolbarRow();
+    private final JButton alignWorkflowButton = new JButton("Align");
     private final JButton toolbarBack = new JButton("Back");
     private final JButton toolbarNext = new JButton("Next");
     private final JButton toolbarSkip = new JButton("Skip step");
     private final JButton toolbarAccept = new JButton("Atlas Accept");
     private final JCheckBox showPointLabels = new JCheckBox("Point labels");
+    private final JCheckBox outerBoundaries = new JCheckBox("Outer atlas boundary only", false);
+    private final JCheckBox showAtlasBoundaries = new JCheckBox("Show atlas boundaries", true);
+    private final JCheckBox lockAspectRatio = new JCheckBox("Lock proportions", true);
+    private final JPanel precisionControls = new JPanel() {
+        @Override public Dimension getMaximumSize() { return new Dimension(Integer.MAX_VALUE, getPreferredSize().height); }
+    };
+    private final JButton stagePrimary = new JButton("Continue");
+    private final JLabel reviewStates = new JLabel();
+    private final JLabel overlayLegend = new JLabel();
+    private ReviewController.CompletedExport lastExport;
+    private JPanel landmarkControls;
+    private JPanel advancedInteriorControls;
+    private JButton landmarksMode;
+    private JButton localMode;
     private final JCheckBox showDeformationGrid = new JCheckBox("Warp grid");
     private final JCheckBox showDisplacementLines = new JCheckBox(
             "Displacement lines", true);
-    private final JCheckBox tissueClipping = new JCheckBox("Tissue clipping");
+    private final JCheckBox tissueClipping = new JCheckBox("Limit atlas regions to section outline");
     private final JCheckBoxMenuItem editTissueCrop =
             new JCheckBoxMenuItem("Edit tissue crop");
     private final JButton viewOptions = new JButton("View ▾");
@@ -339,6 +407,20 @@ public final class SwingReviewPanel extends JPanel
     private JPanel manualPanel;
     private JPanel landmarkPanel;
     private JPanel canvasToolbar;
+    private final javax.swing.JToggleButton selectDotsTool = new javax.swing.JToggleButton("Select dots");
+    private final javax.swing.JToggleButton inspectRegionsTool = new javax.swing.JToggleButton("Identify atlas regions");
+    private final JButton clearGuide = new JButton("Clear guide");
+    private final javax.swing.JProgressBar calculationBar = new javax.swing.JProgressBar(0, 100);
+    private final JLabel calculationDetail = new JLabel(" ");
+    private final JPanel calculationRow = new JPanel(new BorderLayout(8, 0));
+    private final JButton cancelCalculation = new JButton("Cancel calculation");
+    private final WorkflowNoticePanel workflowNotice = new WorkflowNoticePanel();
+    private String lastFailureTitle;
+    private String lastFailureMessage;
+    private long lastFailureRevision = -1;
+    private long lastFailureGeneration = -1;
+    private String lastBoundaryFailureMarkerIdentity = "";
+    private final javax.swing.Timer calculationTimer = new javax.swing.Timer(150, event -> refreshCalculationProgress());
     private JPanel interactionToolbar;
     private JPanel boundaryFitPanel;
     private JPanel boundaryWarpPanel;
@@ -354,6 +436,8 @@ public final class SwingReviewPanel extends JPanel
     private JScrollPane landmarkTableScroll;
     private JScrollPane automaticProvenanceScroll;
     private ReviewViewModel latestModel;
+    private boolean displayGeometryBlocked;
+    private final java.util.Map<JComponent, Boolean> displayEnabledStates = new java.util.IdentityHashMap<>();
     private final CardLayout workflowCards = new CardLayout();
     private final JPanel workflowSurface = new JPanel(workflowCards);
     private final CardLayout inspectorCards = new CardLayout();
@@ -363,7 +447,9 @@ public final class SwingReviewPanel extends JPanel
     private boolean exportInspectorVisible;
     private long pendingManualWarpMoveRevision = -1;
     private String selectedBoundaryFitMatchId;
-    private String selectedBoundaryWarpMatchId;
+    private final java.util.Set<String> selectedBoundaryWarpMatchIds = new java.util.LinkedHashSet<>();
+    private boolean newSectionBorderPending;
+    private boolean newSectionNeedsShapeReview;
     private ReviewSectionMode lastRenderedSectionMode;
     private ReviewSectionMode retainedSectionModePopupSelection;
     private boolean sectionModePopupEscapePressed;
@@ -422,6 +508,13 @@ public final class SwingReviewPanel extends JPanel
         canvas = new ReviewCanvas(controller);
         canvas.setLandmarkCaptureListener(this::addClickedLandmark);
         canvas.setInteractionListener(new ReviewCanvas.InteractionListener() {
+            @Override public void moveManualWarpControls(java.util.Map<String, Point2D> targets) {
+                runCanvasEdit("Interior dots not moved", () -> controller.moveManualWarpControls(targets));
+            }
+            @Override public void moveBoundaryWarpTargets(java.util.Map<String, Point2D> targets) {
+                runCanvasEdit("Border dots not moved", () -> controller.moveBoundaryWarpTargets(targets));
+            }
+
             @Override
             public void translate(final double dx, final double dy) {
                 if (disjoinedMode()) {
@@ -581,17 +674,23 @@ public final class SwingReviewPanel extends JPanel
             @Override
             public void manualWarpSideActivated(
                     final ManualHemisphereWarp2D.AtlasSide side) {
-                if (side == ManualHemisphereWarp2D.AtlasSide.LEFT) {
-                    activeAtlasLeft.setSelected(true);
-                } else {
-                    activeAtlasRight.setSelected(true);
-                }
+                setActiveAtlasSideSelection(side);
                 updateHandleButtonLabels();
             }
 
             @Override
             public void manualWarpPointSelected(final Point2D point) {
+                addInteriorPoint.setText("Add dot");
                 addManualWarpPoint(point);
+            }
+
+            @Override
+            public void manualWarpPointPlacementCancelled() {
+                addInteriorPoint.setText("Add dot");
+                if (workflowStage == ReviewWorkflowStage.INTERIOR) {
+                    setInteriorActionStatus(
+                            "Add canceled. No control was created.");
+                }
             }
 
             @Override
@@ -619,7 +718,13 @@ public final class SwingReviewPanel extends JPanel
             }
 
             @Override
+            public void regionSelected(final int id) {
+                controller.restoreSelectedRegion(java.util.Optional.of(id));
+            }
+
+            @Override
             public void tissueSupportTraceChanged(final int pointCount) {
+                controller.cancelTissueSupportCalculation();
                 updateTissueCropDrawControls(pointCount);
             }
 
@@ -703,7 +808,17 @@ public final class SwingReviewPanel extends JPanel
 
             @Override
             public void boundaryWarpMatchSelected(final String id) {
-                selectedBoundaryWarpMatchId = id;
+                boundaryWarpMatchesSelected(id == null ? java.util.Set.of() : java.util.Set.of(id));
+            }
+
+            @Override
+            public void manualWarpControlSelected(final String id) {
+                updateInteriorPinButtons();
+            }
+
+            @Override
+            public void boundaryWarpMatchesSelected(final java.util.Set<String> ids) {
+                selectedBoundaryWarpMatchIds.clear(); selectedBoundaryWarpMatchIds.addAll(ids);
                 updateBoundaryWarpSelectionButtons();
             }
 
@@ -715,11 +830,7 @@ public final class SwingReviewPanel extends JPanel
                 final boolean previous = updating;
                 updating = true;
                 try {
-                    if (side == ManualHemisphereWarp2D.AtlasSide.LEFT) {
-                        activeAtlasLeft.setSelected(true);
-                    } else {
-                        activeAtlasRight.setSelected(true);
-                    }
+                    setActiveAtlasSideSelection(side);
                     canvas.setActiveHemisphereSide(side);
                 } finally {
                     updating = previous;
@@ -774,8 +885,16 @@ public final class SwingReviewPanel extends JPanel
                 this.manualRoiSession, manualRoiMapping, canvas,
                 this.manualRoiExportService, this.sourceName,
                 this::defaultManualRoiSide);
+        manualRoiEditor.setImageScopeController(controller);
+        controller.bindManualExportOptions(manualRoiEditor::includeCombinedUnion);
+        manualRoiEditor.addPropertyChangeListener("exportOptions", event -> { updateReviewStates(); controller.exportOptionsChanged(); });
+        manualRoiEditor.addPropertyChangeListener("exportRunning", event -> updateStagePrimary());
         this.manualRoiSession.addListener(() -> SwingUtilities.invokeLater(
-                this::refreshManualRoiSummary));
+                () -> { refreshManualRoiSummary(); updateReviewStates(); updateStagePrimary(); updateContextUndo(); }));
+        controller.addExportListener(event -> SwingUtilities.invokeLater(() -> {
+            lastExport = event; updateReviewStates();
+        }));
+        controller.addProjectChangeListener(() -> SwingUtilities.invokeLater(this::updateReviewStates));
         final JComponent controls = buildControls();
         controls.setPreferredSize(new Dimension(
                 INSPECTOR_PREFERRED_WIDTH, 650));
@@ -783,6 +902,18 @@ public final class SwingReviewPanel extends JPanel
                 INSPECTOR_MINIMUM_WIDTH, 420));
         inspectorSurface.setName("reviewInspectorCards");
         inspectorSurface.add(controls, "alignment");
+        manualRegionPicker = new ManualRegionPickerPanel(controller, () -> {
+            if (manualRegionMode && latestModel != null) {
+                manualRoiEditor.updateModel(latestModel);
+                controller.exportOptionsChanged();
+            }
+        });
+        manualRegionContents.setLayout(new BorderLayout(0, 4));
+        manualRegionContents.add(manualRegionPicker, BorderLayout.NORTH);
+        final JScrollPane regionScroll = new JScrollPane(manualRegionContents);
+        regionScroll.getVerticalScrollBar().setUnitIncrement(18);
+        regionScroll.setMinimumSize(new Dimension(INSPECTOR_MINIMUM_WIDTH, 320));
+        regionScroll.setPreferredSize(new Dimension(INSPECTOR_PREFERRED_WIDTH, 600));
         exportService.ifPresent(service -> {
             exportPanel = new SourceSpaceExportPanel(
                     controller, service, this.sourceName,
@@ -793,6 +924,7 @@ public final class SwingReviewPanel extends JPanel
                     INSPECTOR_MINIMUM_WIDTH, 420));
             inspectorSurface.add(exportPanel, "export");
         });
+        inspectorSurface.add(regionScroll, "manualRegion");
         final JSplitPane split = new JSplitPane(
                 JSplitPane.HORIZONTAL_SPLIT,
                 canvasHost(),
@@ -813,7 +945,33 @@ public final class SwingReviewPanel extends JPanel
                 "Section 1", mapping.sourceWidth(), mapping.sourceHeight());
     }
 
+    public void setManualRegionMode(final boolean enabled) {
+        if (manualRegionMode == enabled) return;
+        manualRegionMode = enabled;
+        canvas.setManualRegionMode(enabled);
+        canvasToolbar.setVisible(!enabled);
+        manualRegionToolbar.setVisible(enabled);
+        fixedFooter.setVisible(!enabled);
+        canvasFooter.setVisible(!enabled);
+        if (enabled) {
+            manualRegionContents.add(manualRoiEditor.simpleRegionControls(), BorderLayout.CENTER);
+            setWorkflowStage(ReviewWorkflowStage.STRUCTURE, false);
+            canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
+            canvas.setBoxSelectionEnabled(false);
+            canvas.setRegionInspectionEnabled(false);
+            if (latestModel != null) {
+                manualRegionPicker.updateModel(latestModel);
+                manualRoiEditor.updateModel(latestModel);
+            }
+        }
+        showAlignmentInspector();
+        if (!enabled && latestModel != null) render(latestModel);
+        revalidate();
+        repaint();
+    }
+
     private ReviewerRoiSide defaultManualRoiSide() {
+        if (manualRegionMode) return manualRegionPicker.side();
         if (activeAtlasRight.isSelected()) {
             return ReviewerRoiSide.RIGHT;
         }
@@ -851,6 +1009,155 @@ public final class SwingReviewPanel extends JPanel
         return canvas;
     }
 
+    /**
+     * Dispatches the review-window keyboard Undo to the history owned by the
+     * visible workflow stage. Draw ROIs has an independent source-coordinate
+     * history, so a missing ROI entry must never fall through to atlas history.
+     */
+    boolean undoForShortcut(final Component focusOwner) {
+        if (SwingReviewWindow.isEditableTextFocus(focusOwner)) {
+            return false;
+        }
+        if (workflowStage == ReviewWorkflowStage.STRUCTURE) {
+            if (!manualRoiSession.canUndo()) {
+                return false;
+            }
+            manualRoiSession.undo();
+            return true;
+        }
+        if (latestModel == null || !latestModel.canUndo()) {
+            return false;
+        }
+        controller.undo();
+        return true;
+    }
+
+    /** See {@link #undoForShortcut(Component)} for the stage routing rule. */
+    boolean redoForShortcut(final Component focusOwner) {
+        if (SwingReviewWindow.isEditableTextFocus(focusOwner)) {
+            return false;
+        }
+        if (workflowStage == ReviewWorkflowStage.STRUCTURE) {
+            if (!manualRoiSession.canRedo()) {
+                return false;
+            }
+            manualRoiSession.redo();
+            return true;
+        }
+        if (latestModel == null || !latestModel.canRedo()) {
+            return false;
+        }
+        controller.redo();
+        return true;
+    }
+
+    private void updateContextUndo() {
+        final boolean roi = workflowStage == ReviewWorkflowStage.STRUCTURE;
+        toolbarUndo.setText(roi ? "ROI Undo" : "Alignment Undo");
+        toolbarRedo.setText(roi ? "ROI Redo" : "Alignment Redo");
+        toolbarUndo.setEnabled(roi ? manualRoiSession.canUndo()
+                : latestModel != null && latestModel.canUndo() && !controller.manualWarpCalculationRunning());
+        toolbarRedo.setEnabled(roi ? manualRoiSession.canRedo()
+                : latestModel != null && latestModel.canRedo() && !controller.manualWarpCalculationRunning());
+        toolbarUndo.setToolTipText(roi ? "Undo the last edit to your ROIs" : "Undo the last alignment edit");
+        toolbarRedo.setToolTipText(roi ? "Redo an ROI edit" : "Redo an alignment edit");
+        compactMeasured(toolbarUndo); compactMeasured(toolbarRedo);
+    }
+
+    public void setDisplayGeometryBlocked(final boolean blocked) {
+        restoreDisplayControlStates();
+        displayGeometryBlocked = blocked;
+        manualRegionPicker.setBlocked(blocked);
+        manualRoiEditor.setDisplayGeometryBlocked(blocked);
+        if (exportPanel != null) exportPanel.setDisplayGeometryBlocked(blocked);
+        if (blocked) disableGeometryControls(this);
+        else if (latestModel != null) render(latestModel);
+    }
+
+    public JComponent projectViewControls() { return viewPopup; }
+
+    private void restoreDisplayControlStates() {
+        displayEnabledStates.forEach(JComponent::setEnabled); displayEnabledStates.clear();
+    }
+
+    private void disableGeometryControls(final Component component) {
+        if (component instanceof JComponent displayOnly && Boolean.TRUE.equals(displayOnly.getClientProperty("displayOnlyControl"))) return;
+        if (component instanceof javax.swing.AbstractButton || component instanceof JComboBox<?>
+                || component instanceof JSpinner || component instanceof JSlider || component instanceof javax.swing.text.JTextComponent) {
+            final JComponent control = (JComponent) component;
+            displayEnabledStates.put(control, control.isEnabled()); control.setEnabled(false);
+        }
+        if (component instanceof java.awt.Container container) for (Component child : container.getComponents()) disableGeometryControls(child);
+    }
+
+    public org.atlasalign.plugin.project.ReviewUiState captureProjectUi() {
+        stageDotSelections.put(workflowStage, canvas.selectedDotIds());
+        stageSelectionModes.put(workflowStage, selectDotsTool.isSelected());
+        return new org.atlasalign.plugin.project.ReviewUiState(workflowStage, canvas.interactionTool(),
+                canvas.comparisonMode(), canvas.viewport(), canvas.landmarkLabelsVisible(),
+                canvas.deformationGridVisible(), canvas.displacementLinesVisible(), canvas.singleTissuePane(),
+                canvas.selectedRegionColor().getRGB(), canvas.dimRegionColor().getRGB(), canvas.regionStrokeWidth(),
+                canvas.overlayOpacity(), canvas.aspectRatioLocked(), canvas.outerBoundariesOnly(),
+                canvas.activeHemisphereSide(), controller.selectedRegionId(), controller.showAtlasAnatomy(), canvas.placementTool(), canvas.sectionOutlineDraft(),
+                new org.atlasalign.plugin.project.ReviewWorkspaceState(
+                        setupAtlasBrowser.preferenceSnapshot(), manualRoiEditor.captureTrimWorkspace(),
+                        stageDotSelections, stageSelectionModes, manualRegionMode, manualRegionPicker.side()));
+    }
+
+    public void restoreProjectUi(final org.atlasalign.plugin.project.ReviewUiState saved) {
+        // Restoring a visible stage is not a new user entry. In particular,
+        // saved Border drafts must wait for an explicit recalculation, and the
+        // verified atlas plane may still be loading when this method runs.
+        setManualRegionMode(saved.workspace().manualRegionMode());
+        manualRegionPicker.setSide(saved.workspace().manualRegionSide());
+        setWorkflowStage(manualRegionMode ? ReviewWorkflowStage.STRUCTURE : saved.stage(), false);
+        final boolean safeInteriorRestore = saved.stage()
+                == ReviewWorkflowStage.INTERIOR;
+        final ReviewCanvas.InteractionTool restoredTool = safeInteriorRestore
+                ? ReviewCanvas.InteractionTool.POINTS : saved.tool();
+        if (safeInteriorRestore) {
+            closeAdvancedInterior();
+        }
+        canvas.setInteractionTool(restoredTool);
+        canvas.setComparisonMode(saved.comparison());
+        landmarkControls.setVisible(!safeInteriorRestore
+                && saved.stage() == ReviewWorkflowStage.INTERIOR
+                && saved.tool() == ReviewCanvas.InteractionTool.LANDMARKS);
+        panTool.setSelected(restoredTool == ReviewCanvas.InteractionTool.PAN);
+        transformTool.setSelected(restoredTool == ReviewCanvas.InteractionTool.TRANSFORM);
+        borderTool.setSelected(restoredTool == ReviewCanvas.InteractionTool.BORDER);
+        pointsTool.setSelected(restoredTool == ReviewCanvas.InteractionTool.POINTS
+                || restoredTool == ReviewCanvas.InteractionTool.LANDMARKS);
+        canvas.setLandmarkLabelsVisible(saved.landmarkLabels());
+        canvas.setDeformationGridVisible(saved.deformationGrid()); canvas.setDisplacementLinesVisible(saved.displacementLines());
+        canvas.setSingleTissuePane(manualRegionMode || safeInteriorRestore
+                || saved.singleTissuePane());
+        canvas.setRegionStyle(new Color(saved.selectedGuideArgb(), true), new Color(saved.dimGuideArgb(), true), saved.regionStrokeWidth());
+        canvas.setOverlayOpacity(saved.overlayOpacity()); canvas.setAspectRatioLocked(saved.aspectRatioLocked());
+        canvas.setOuterBoundariesOnly(saved.outerBoundariesOnly()); canvas.setActiveHemisphereSide(saved.activeSide());
+        canvas.setPlacementTool(saved.placementTool()); lockAspectRatio.setSelected(saved.aspectRatioLocked()); outerBoundaries.setSelected(saved.outerBoundariesOnly());
+        showPointLabels.setSelected(saved.landmarkLabels()); showDeformationGrid.setSelected(saved.deformationGrid());
+        showDisplacementLines.setSelected(saved.displacementLines()); overlayOpacity.setValue((int) Math.round(saved.overlayOpacity() * 100));
+        guideThickness.setValue(saved.regionStrokeWidth());
+        setActiveAtlasSideSelection(saved.activeSide());
+        showBefore.setSelected(saved.comparison() == ReviewCanvas.ComparisonMode.BEFORE);
+        showAfter.setSelected(saved.comparison() == ReviewCanvas.ComparisonMode.AFTER);
+        showCompare.setSelected(saved.comparison() == ReviewCanvas.ComparisonMode.COMPARE);
+        controller.restoreSelectedRegion(saved.selectedRegionId()); controller.setShowAtlasAnatomy(saved.showAtlasAnatomy());
+        canvas.restoreViewport(saved.viewport());
+        canvas.restoreSectionOutlineDraft(saved.sectionOutlineDraft());
+        sectionOutlineMode.setSelectedItem(saved.sectionOutlineDraft().freehand() ? "Freehand" : "Polygon");
+        canvas.setSectionOutlineDraftVisible(saved.stage() == ReviewWorkflowStage.SETUP_AND_PLANE);
+        setupAtlasBrowser.restorePreferences(saved.workspace().regions());
+        roiAtlasBrowser.restorePreferences(saved.workspace().regions());
+        manualRoiEditor.restoreTrimWorkspace(saved.workspace().trim());
+        stageDotSelections.clear(); stageDotSelections.putAll(saved.workspace().selectedDots());
+        stageSelectionModes.clear(); stageSelectionModes.putAll(saved.workspace().selectionModes());
+        final boolean selecting = stageSelectionModes.getOrDefault(saved.stage(), false);
+        selectDotsTool.setSelected(selecting); canvas.setBoxSelectionEnabled(selecting);
+        canvas.restoreSelectedDotIds(stageDotSelections.getOrDefault(saved.stage(), java.util.Set.of()));
+    }
+
     String landmarkCaptureStatusTextForTests() {
         return landmarkCaptureStatus.getText();
     }
@@ -874,12 +1181,139 @@ public final class SwingReviewPanel extends JPanel
                 .map(SelectedAtlasContour::isPresent).orElse(false);
     }
 
+    @Override public void addNotify() { super.addNotify(); calculationTimer.start(); }
+    @Override public void removeNotify() { calculationTimer.stop(); super.removeNotify(); }
+
+    private void restoreCanvasStageTool() {
+        canvas.setInteractionTool(workflowStage == ReviewWorkflowStage.BORDER
+                ? ReviewCanvas.InteractionTool.BORDER
+                : workflowStage == ReviewWorkflowStage.SETUP_AND_PLANE || workflowStage == ReviewWorkflowStage.MATCH
+                ? ReviewCanvas.InteractionTool.TRANSFORM : ReviewCanvas.InteractionTool.POINTS);
+    }
+
+    private void refreshCalculationProgress() {
+        final var progress = controller.calculationProgress();
+        final boolean running = controller.manualWarpCalculationRunning()
+                || latestModel != null && latestModel.boundaryWarp().loading();
+        calculationRow.setVisible(running);
+        cancelCalculation.setVisible(running);
+        cancelCalculation.setEnabled(running);
+        if (!running) {
+            calculationBar.setIndeterminate(false);
+            calculationBar.setValue(0);
+            calculationBar.setString("");
+            calculationDetail.setText(" ");
+            calculationDetail.setToolTipText(null);
+            return;
+        }
+        if (progress.running() && !progress.task().isEmpty()) {
+            calculationBar.setIndeterminate(false);
+            calculationBar.setValue(progress.percent());
+            calculationBar.setString(progress.task() + " " + progress.percent() + "%");
+            calculationDetail.setText(progress.phase() + String.format(Locale.ROOT, " · %.1f s", progress.elapsedSeconds()));
+            calculationDetail.setToolTipText(calculationDetail.getText());
+        } else {
+            calculationBar.setIndeterminate(true);
+            calculationBar.setString("Preparing calculation");
+            calculationDetail.setText("Preparing points and constraints");
+        }
+    }
+
+    private void refreshWorkflowNotice() {
+        if (latestModel == null) return;
+        final var model = latestModel;
+        final var progress = controller.calculationProgress();
+        if (lastFailureTitle != null && (model.reviewState().contentRevision() != lastFailureRevision
+                || progress.generation() != lastFailureGeneration)) {
+            lastFailureTitle = null;
+        }
+        if (lastFailureTitle != null) {
+            workflowNotice.showNotice(lastFailureTitle,
+                    "Your last completed result is unchanged. Read Details, then adjust the request and try again.",
+                    lastFailureMessage, true);
+            return;
+        }
+        if (newSectionNeedsShapeReview && workflowStage == ReviewWorkflowStage.SETUP_AND_PLANE) {
+            workflowNotice.showNotice("Choose the section shape",
+                    "Too little tissue is visible to tell whether both halves are present. Choose Full, Half or Disjoined under Section, check the placement, then select Border.",
+                    "", false);
+            return;
+        }
+        final var border = model.boundaryWarp();
+        if (border.previewFailed()) {
+            final String failedSides = boundaryFailureSideNames(border);
+            final String heading = failedSides.isBlank()
+                    ? "Border preview stopped"
+                    : "Border preview stopped on " + failedSides;
+            final String details = boundaryFailureDetails(border, model);
+            workflowNotice.showNotice(heading,
+                    "The applied atlas is unchanged. Adjust the affected side's dots, then choose Preview warp again.",
+                    details, true);
+            return;
+        }
+        // A recheck flag can belong to an archived draft, including after
+        // Interior edits. It does not invalidate the installed alignment.
+        // Prompt only while editing a draft that actually needs a new preview.
+        if (workflowStage == ReviewWorkflowStage.BORDER && !border.loading()
+                && (border.primary().hasUnappliedChanges() || border.secondary().hasUnappliedChanges())) {
+            workflowNotice.showNotice("Border draft needs a preview before Apply",
+                    "Your applied alignment is unchanged. To use these Border changes, click Preview warp, inspect the result, then Apply warp.",
+                    border.message().orElse("Your edited points and ignored edges are retained. You can keep the applied alignment without applying this draft."), false);
+            return;
+        }
+        final var changedGuides = manualRoiSession.snapshot().rois().stream()
+                .filter(roi -> roi.guideLink().filter(guide -> guide.coronalLevel() != model.coronalLevel()
+                        || guide.alignmentRevision() != model.reviewState().contentRevision()
+                        || !guide.atlasIdentityHash().equals(model.reviewState().basis().atlas().identitySha256())).isPresent())
+                .map(org.atlasalign.application.roi.ReviewerRoi::name).toList();
+        if (!changedGuides.isEmpty() && (workflowStage == ReviewWorkflowStage.STRUCTURE
+                || workflowStage == ReviewWorkflowStage.ACCEPT_EXPORT)) {
+            workflowNotice.showNotice("Atlas guide changed - check your copied ROIs",
+                    "Your ROI shapes stayed where you drew them. Compare them with the tissue before exporting.",
+                    "ROIs to check:\n" + String.join("\n", changedGuides), false);
+            return;
+        }
+        final String previewDistortion = border.completePreview()
+                ? candidateBoundaryDistortionDetails(border) : "";
+        final String installedDistortion = installedBoundaryDistortionDetails(model);
+        if (!previewDistortion.isBlank() || !installedDistortion.isBlank()) {
+            final String body = !previewDistortion.isBlank()
+                    ? "The green border preview passed the no-fold check, but parts may stretch or compress strongly. Inspect internal outlines before applying."
+                    : "The applied border passed the no-fold check, but parts may stretch or compress strongly. Inspect internal outlines before accepting.";
+            final String details = joinDetails(
+                    previewDistortion.isBlank() ? "" : "Preview advisory flags:\n" + previewDistortion,
+                    installedDistortion.isBlank() ? "" : "Installed advisory flags:\n" + installedDistortion);
+            workflowNotice.showNotice("Large border distortion - review the anatomy",
+                    body, details, false);
+            return;
+        }
+        workflowNotice.setVisible(false);
+    }
+
     @Override
     public void render(final ReviewViewModel model) {
+        restoreDisplayControlStates();
         updating = true;
         try {
             latestModel = model;
+            if (manualRegionMode) {
+                canvas.setModel(model);
+                manualRegionPicker.updateModel(model);
+                manualRoiEditor.updateModel(model);
+                manualRoiEditor.refreshExportReadiness();
+                return;
+            }
+            updateRegionBrowsers(model);
+            refreshCalculationProgress();
+            final boolean interiorCalculationRunning =
+                    controller.manualWarpCalculationRunning();
             canvas.setModel(model);
+            fitNewBoundaryFailureLocation(model);
+            canvas.setManualWarpCalculationPending(
+                    interiorCalculationRunning);
+            selectDotsTool.setEnabled(!interiorCalculationRunning && !model.boundaryWarp().loading()
+                    && (workflowStage == ReviewWorkflowStage.BORDER || workflowStage == ReviewWorkflowStage.INTERIOR
+                    || workflowStage == ReviewWorkflowStage.STRUCTURE));
             manualRoiEditor.updateModel(model);
             if (guidedManualPanel != null) {
                 guidedManualPanel.updateModel(model);
@@ -887,7 +1321,7 @@ public final class SwingReviewPanel extends JPanel
             if (!levelSlider.getValueIsAdjusting()) levelSlider.setValue(model.coronalLevel());
             setWrappedLabelText(levelLabel, wrappedHtml(String.format(
                     Locale.ROOT,
-                    "Level %d — %d µm from anterior origin (not bregma)",
+                    "Atlas level %d — %d µm from anterior origin (not bregma)",
                     model.coronalLevel(),
                     model.reviewState().content().coronalLevel()
                             .anteriorOriginMicrometers())));
@@ -897,14 +1331,14 @@ public final class SwingReviewPanel extends JPanel
                     tilt.sagittalDegrees()));
             if (!horizontalTiltSlider.getValueIsAdjusting()) horizontalTiltSlider.setValue((int) Math.round(
                     tilt.horizontalDegrees()));
+            leftRightTiltValue.setValue(tilt.sagittalDegrees());
+            topBottomTiltValue.setValue(tilt.horizontalDegrees());
+            cuttingPlaneDiagram.setTilt(tilt);
             showAtlasAnatomy.setSelected(model.showAtlasAnatomy());
-            tiltLabel.setText(String.format(
-                    Locale.ROOT,
-                    "Sagittal tilt %.1f°", tilt.sagittalDegrees()));
-            horizontalTiltLabel.setText(String.format(
-                    Locale.ROOT, "Horizontal tilt %.1f°",
-                    tilt.horizontalDegrees()));
-            setWrappedLabelText(initialProposal, initialProposalText(model));
+            tiltLabel.setText("Left–right cutting tilt (°)");
+            horizontalTiltLabel.setText("Top–bottom cutting tilt (°)");
+            setWrappedLabelText(initialProposal, initialProposalText(model.reviewState().basis()));
+            setWrappedLabelText(setupPlaneOrigin, wrappedHtml(setupPlaneOriginText(model), 260));
             setWrappedLabelText(
                     automaticGuidance, automaticPlaneGuidance(model));
             automaticProvenance.setText(
@@ -922,6 +1356,7 @@ public final class SwingReviewPanel extends JPanel
             selectHemisphere(model.observedHemisphere());
             final ReviewSectionMode renderedMode = model.reviewState()
                     .content().reviewSectionMode();
+            updateHalfFitSideSuggestion(model, renderedMode);
             sectionMode.setSelectedItem(renderedMode);
             final boolean clip = model.reviewState().content()
                     .tissueClippingEnabled();
@@ -946,6 +1381,7 @@ public final class SwingReviewPanel extends JPanel
                 canvas.setTissueSupportEditing(false);
             }
             lastRenderedSectionMode = renderedMode;
+            setActiveAtlasSideSelection(canvas.activeHemisphereSide());
             setHemisphereEnabled(model);
             setEnabledRecursively(manualPanel, manual);
             setEnabledRecursively(landmarkPanel, manual);
@@ -958,33 +1394,32 @@ public final class SwingReviewPanel extends JPanel
             refineManually.setText(manual
                     ? "Manual refinement active"
                     : "Refine manually");
-            undo.setEnabled(model.canUndo());
-            redo.setEnabled(model.canRedo());
-            reset.setEnabled(model.canReset());
-            toolbarUndo.setEnabled(model.canUndo());
-            toolbarRedo.setEnabled(model.canRedo());
-            toolbarReset.setEnabled(model.canReset());
+            undo.setEnabled(model.canUndo() && !interiorCalculationRunning);
+            redo.setEnabled(model.canRedo() && !interiorCalculationRunning);
+            reset.setEnabled(model.canReset() && !interiorCalculationRunning);
+            updateContextUndo();
+            toolbarReset.setEnabled(model.canReset()
+                    && !interiorCalculationRunning);
             makeAtlasUpright.setEnabled(controller.canMakeAtlasUpright());
+            autoFitSection.setEnabled(controller.canAutoFitToSection());
+            cancelSetupFit.setVisible(controller.setupFitRunning());
+            makeAtlasUpright.setVisible(!controller.setupFitRunning());
+            setWrappedLabelText(setupFitStatus, wrappedHtml(controller.setupFitStatus()));
+            setupFitStatus.setToolTipText(controller.setupFitStatus());
             toolbarBack.setEnabled(manual
                     && (workflowStage.index() > 0
                             || exportInspectorVisible));
-            toolbarNext.setEnabled(manual
+            toolbarNext.setEnabled(manual && !interiorCalculationRunning
+                    && !controller.setupFitRunning()
                     && workflowStage != ReviewWorkflowStage.ACCEPT_EXPORT
                     && !exportInspectorVisible);
-            toolbarSkip.setEnabled(manual
+            toolbarSkip.setEnabled(manual && !interiorCalculationRunning
                     && workflowStage != ReviewWorkflowStage.SETUP_AND_PLANE
                     && workflowStage != ReviewWorkflowStage.ACCEPT_EXPORT
                     && !exportInspectorVisible);
             updateStageSkipLabel();
-            for (int index = 0; index < workflowStepButtons.length; index++) {
-                workflowStepButtons[index].setEnabled(manual
-                        && index != workflowStage.index()
-                        && !(index == ReviewWorkflowStage.MATCH.index()
-                                && (model.reviewState().content()
-                                        .hemisphereWarp().isPresent()
-                                || model.reviewState().content()
-                                        .localWarp().isPresent())));
-            }
+            updateWorkflowStepButtons(manual,
+                    interiorCalculationRunning || controller.setupFitRunning());
             toolbarAccept.setText(model.accepted()
                     && exportPanel != null ? "Atlas export" : "Atlas Accept");
             final boolean boundaryFitActive = model.boundaryFit().active();
@@ -993,11 +1428,13 @@ public final class SwingReviewPanel extends JPanel
                     && workflowStage == ReviewWorkflowStage.MATCH;
             final boolean boundaryWarpEditing = boundaryWarpActive
                     && workflowStage == ReviewWorkflowStage.BORDER;
-            toolbarAccept.setEnabled((!model.accepted()
+            toolbarAccept.setEnabled(!interiorCalculationRunning
+                    && (!model.accepted()
                     || exportPanel != null) && !boundaryFitEditing
                     && !boundaryWarpEditing);
             warnings.setSelected(model.warningsAcknowledged());
-            accept.setEnabled(!model.accepted() && !boundaryFitEditing
+            accept.setEnabled(!interiorCalculationRunning
+                    && !model.accepted() && !boundaryFitEditing
                     && !boundaryWarpEditing);
             revoke.setEnabled(model.accepted());
             acceptance.setText(model.accepted()
@@ -1030,6 +1467,10 @@ public final class SwingReviewPanel extends JPanel
                     .manualSidePlacement().isIdentity();
             final boolean deformingWarp = localWarp || hemisphereWarp;
             final boolean anyLocalWarp = deformingWarp || sidePlacement;
+            final boolean outerBorderLocked = outerBorderLocked(model);
+            final String lockedFitExplanation = outerBorderLocked
+                    ? "Outer border locked. Return to Setup and clear or Undo the warp before global fitting."
+                    : null;
             final String points = fitPairs == 1 ? " point" : " points";
             fitLandmarks.setText("Fit similarity (" + fitPairs
                     + points + ")");
@@ -1040,55 +1481,60 @@ public final class SwingReviewPanel extends JPanel
                     + fitPairs + " FIT)");
             fitLocalWarpToolbar.setText("Fit generic local (" + fitPairs
                     + ")");
-            final boolean exactBoundary = false;
             fitLandmarks.setEnabled(
-                    manual && !exactBoundary && fitPairs >= 2);
+                    manual && !outerBorderLocked && fitPairs >= 2);
             fitLandmarksToolbar.setEnabled(
-                    manual && !exactBoundary && fitPairs >= 2);
+                    manual && !outerBorderLocked && fitPairs >= 2);
             fitLandmarksAffine.setEnabled(
-                    manual && !exactBoundary && fitPairs >= 3);
+                    manual && !outerBorderLocked && fitPairs >= 3);
             fitLandmarksLocalWarp.setEnabled(
-                    manual && !exactBoundary && fitPairs >= 4
+                    manual && !outerBorderLocked && fitPairs >= 4
                     && !anyLocalWarp);
             fitLocalWarpToolbar.setEnabled(
-                    manual && !exactBoundary && fitPairs >= 4
+                    manual && !outerBorderLocked && fitPairs >= 4
                     && !anyLocalWarp);
-            clearLocalWarp.setEnabled(manual && anyLocalWarp);
-            toolbarClearWarp.setEnabled(manual && anyLocalWarp);
+            clearLocalWarp.setEnabled(manual && anyLocalWarp
+                    && !outerBorderLocked);
+            toolbarClearWarp.setEnabled(manual && anyLocalWarp
+                    && workflowStage
+                            == ReviewWorkflowStage.SETUP_AND_PLANE);
+            fitLandmarks.setToolTipText(lockedFitExplanation);
+            fitLandmarksToolbar.setToolTipText(lockedFitExplanation);
+            fitLandmarksAffine.setToolTipText(lockedFitExplanation);
+            fitLandmarksLocalWarp.setToolTipText(lockedFitExplanation);
+            fitLocalWarpToolbar.setToolTipText(lockedFitExplanation);
+            clearLocalWarp.setToolTipText(lockedFitExplanation);
+            toolbarClearWarp.setToolTipText(outerBorderLocked
+                    && workflowStage != ReviewWorkflowStage.SETUP_AND_PLANE
+                    ? "Outer border locked. Return to Setup to intentionally clear the alignment."
+                    : null);
             final boolean sideHandlesReady = manual
                     && model.orientation().confirmed()
                     && model.selectedAtlasContour()
                     .map(SelectedAtlasContour::isPresent).orElse(false);
             final boolean sideMeshReady = manual
-                    && model.orientation().confirmed();
+                    && model.orientation().confirmed()
+                    && !controller.boundaryWarpState().loading();
             final boolean halfMode = renderedMode == ReviewSectionMode.HALF;
-            final ManualHemisphereWarp2D.AtlasSide visibleHalfSide =
-                    model.observedHemisphere()
-                            == ObservedAnatomicalHemisphere.RIGHT
-                            ? ManualHemisphereWarp2D.AtlasSide.RIGHT
-                            : ManualHemisphereWarp2D.AtlasSide.LEFT;
+            final Optional<ManualHemisphereWarp2D.AtlasSide> visibleHalfSide =
+                    suggestedHalfFitSide(model);
             final boolean remnantIncluded = includeOppositeHalfRemnant
                     .isSelected();
-            activeAtlasLeft.setEnabled(sideMeshReady && (!halfMode
-                    || visibleHalfSide
-                            == ManualHemisphereWarp2D.AtlasSide.LEFT
+            activeAtlasLeft.setEnabled(sideMeshReady
+                    && !interiorCalculationRunning && (!halfMode
+                    || visibleHalfSide.filter(side -> side
+                            == ManualHemisphereWarp2D.AtlasSide.LEFT)
+                            .isPresent()
                     || remnantIncluded));
-            activeAtlasRight.setEnabled(sideMeshReady && (!halfMode
-                    || visibleHalfSide
-                            == ManualHemisphereWarp2D.AtlasSide.RIGHT
+            activeAtlasRight.setEnabled(sideMeshReady
+                    && !interiorCalculationRunning && (!halfMode
+                    || visibleHalfSide.filter(side -> side
+                            == ManualHemisphereWarp2D.AtlasSide.RIGHT)
+                            .isPresent()
                     || remnantIncluded));
-            if (halfMode && !remnantIncluded
-                    && model.observedHemisphere()
-                            != ObservedAnatomicalHemisphere.UNSURE
-                    && model.observedHemisphere()
-                            != ObservedAnatomicalHemisphere.BOTH) {
-                if (visibleHalfSide
-                        == ManualHemisphereWarp2D.AtlasSide.LEFT) {
-                    activeAtlasLeft.setSelected(true);
-                } else {
-                    activeAtlasRight.setSelected(true);
-                }
-                canvas.setActiveHemisphereSide(visibleHalfSide);
+            if (halfMode && !remnantIncluded && visibleHalfSide.isPresent()) {
+                setActiveAtlasSideSelection(visibleHalfSide.orElseThrow());
+                canvas.setActiveHemisphereSide(visibleHalfSide.orElseThrow());
             }
             updateToolSensitiveActionEnablement(model);
             resuggestBoundary.setEnabled(sideMeshReady
@@ -1102,27 +1548,22 @@ public final class SwingReviewPanel extends JPanel
                                     .MINIMUM_CONTROLS_PER_COMPONENT);
             cancelTissueCropDraw.setEnabled(manual
                     && canvas.tissueSupportTracing());
-            resetWarpSide.setEnabled(manual && (hemisphereWarp
-                    || sidePlacement));
             skipInteriorStage.setEnabled(manual);
             updateHandleButtonLabels();
             seedAtlasLeftHandles.setToolTipText(
                     "Create or replace a dense Fiji-style editable outline for the selected structure on the active atlas side");
             clearSelectedStructure.setToolTipText(
                     "Remove only the selected acronym's controls on the active atlas side");
-            seedAtlasRightHandles.setToolTipText(
-                    "Replace the regular interior control group with 4–64 distributed points on the active atlas side");
+            updateInteriorDots.setToolTipText(
+                    "Replace the regular interior grid with this many dots on each supported side");
             transformTool.setEnabled(manual
                     && !localWarp && !hemisphereWarp);
-            final boolean halfLateralityReady = renderedMode
+            final boolean halfFitSideReady = renderedMode
                     != ReviewSectionMode.HALF
-                    || model.observedHemisphere()
-                    == ObservedAnatomicalHemisphere.LEFT
-                    || model.observedHemisphere()
-                    == ObservedAnatomicalHemisphere.RIGHT;
+                    || suggestedHalfFitSide(model).isPresent();
             borderTool.setEnabled(manual && !localWarp
                     && !boundaryFitEditing && model.orientation().confirmed()
-                    && halfLateralityReady && cropAvailable
+                    && halfFitSideReady && cropAvailable
                     && model.atlasPlane().isPresent()
                     && !model.atlasPlaneLoading());
             pointsTool.setEnabled(manual && !boundaryFitEditing
@@ -1133,7 +1574,7 @@ public final class SwingReviewPanel extends JPanel
                 pointsTool.setSelected(true);
                 canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
             } else if (!deformingWarp
-                    && workflowStage == ReviewWorkflowStage.SETUP_AND_PLANE
+                    && workflowStage == ReviewWorkflowStage.SETUP_AND_PLANE && !panTool.isSelected()
                     && !boundaryFitEditing && !boundaryWarpEditing) {
                 transformTool.setSelected(true);
                 canvas.setInteractionTool(
@@ -1150,37 +1591,39 @@ public final class SwingReviewPanel extends JPanel
             renderSelectedTarget(model);
             renderBoundaryFit(model, manual, deformingWarp);
             renderBoundaryWarp(model, manual, localWarp);
+            updateInteriorDotStatus(model);
+            updateInteriorCalculationControls(manual);
             renderStructureAdjustment(model, manual);
             if (pendingManualWarpMoveRevision >= 0
                     && model.reviewState().contentRevision()
                     > pendingManualWarpMoveRevision
                     && model.reviewState().content().hemisphereWarp()
                             .isPresent()) {
-                final double solveMillis = model.reviewState().content()
-                        .hemisphereWarp().orElseThrow().diagnostics()
-                        .solveMillis();
-                setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(
-                        String.format(Locale.ROOT,
-                                "Installed one atomic audited warp revision in "
-                                + "%.1f ms of solver time. The endpoint is at "
-                                + "the requested or last safe clamped position.",
-                                solveMillis)));
                 pendingManualWarpMoveRevision = -1;
             }
-            controller.takeManualWarpStatusMessage().ifPresent(message ->
-                    setWrappedLabelText(landmarkCaptureStatus,
-                            wrappedHtml(message)));
+            controller.takeManualWarpStatusMessage().ifPresent(message -> {
+                setWrappedLabelText(landmarkCaptureStatus,
+                        wrappedHtml(message));
+                setInteriorActionStatus(message);
+            });
             errorStatus.setText(model.atlasPlaneError()
                     .map(value -> "Atlas load: " + value)
                     .orElse(" "));
             manualRoiEditor.refreshExportReadiness();
+            setEnabledRecursively(precisionControls, canvas.precisionEditingAvailable());
+            precisionControls.setToolTipText(canvas.precisionEditingAvailable() ? "Each Apply is one undoable change; distances use source pixels"
+                    : "Placement controls require an editable coarse placement; undo or clear local refinement to return to Setup");
+            updateStagePrimary(); updateReviewStates();
             compactStatus.setText(compactStatusText(model));
             compactStatus.setToolTipText(hemisphereWarp
                     ? hemisphereWarpStatusText(model)
                     : "Reviewer controls are manual geometry and never automatic evidence.");
+            refreshWorkflowNotice();
         } finally {
             updating = false;
+            if (displayGeometryBlocked) disableGeometryControls(this);
         }
+        if (newSectionBorderPending) SwingUtilities.invokeLater(this::startNewSectionBorderIfReady);
     }
 
     @Override
@@ -1191,6 +1634,11 @@ public final class SwingReviewPanel extends JPanel
             pendingManualWarpMoveRevision = -1;
         }
         errorStatus.setText(title + ": " + message);
+        lastFailureTitle = title;
+        lastFailureMessage = message;
+        lastFailureRevision = controller.state().contentRevision();
+        lastFailureGeneration = controller.calculationProgress().generation();
+        refreshWorkflowNotice();
         if (!GraphicsEnvironment.isHeadless()) {
             JOptionPane.showMessageDialog(
                     this,
@@ -1205,15 +1653,12 @@ public final class SwingReviewPanel extends JPanel
             final boolean manual,
             final boolean deformingWarp) {
         final var state = model.boundaryFit();
-        final boolean halfLateralityReady = model.reviewState().content()
+        final boolean halfFitSideReady = model.reviewState().content()
                 .reviewSectionMode() != ReviewSectionMode.HALF
-                || model.observedHemisphere()
-                == ObservedAnatomicalHemisphere.LEFT
-                || model.observedHemisphere()
-                == ObservedAnatomicalHemisphere.RIGHT;
+                || suggestedHalfFitSide(model).isPresent();
         final boolean ready = manual && !deformingWarp
                 && model.orientation().confirmed()
-                && halfLateralityReady
+                && halfFitSideReady
                 && model.reviewState().content().reviewedTissueSupport()
                         .isPresent()
                 && model.atlasPlane().isPresent()
@@ -1262,37 +1707,49 @@ public final class SwingReviewPanel extends JPanel
             final boolean manual,
             final boolean genericLocalWarp) {
         final var state = model.boundaryWarp();
-        final boolean ready = manual && !genericLocalWarp
+        final boolean stacked = model.reviewState().content().hasStackedPieceFit();
+        final boolean halfFitSideReady = model.reviewState().content()
+                .reviewSectionMode() != ReviewSectionMode.HALF
+                || suggestedHalfFitSide(model).isPresent();
+        final boolean ready = manual && !genericLocalWarp && !stacked
+                && halfFitSideReady
                 && model.orientation().confirmed()
                 && model.reviewState().content().reviewedTissueSupport()
                         .isPresent()
                 && model.atlasPlane().isPresent()
                 && !model.atlasPlaneLoading();
         updateBoundaryWarpButtonLabel();
-        suggestBoundaryWarpPairs.setText(state.active()
-                ? "Resume border points" : "Prepare border points");
+        suggestBoundaryWarpPairs.setText("Edit border points");
         suggestBoundaryWarpPairs.setEnabled(ready && !state.loading());
-        resuggestBoundaryWarpPairs.setEnabled(ready
-                && state.draft().isPresent() && !state.loading());
+        resuggestBoundaryWarpPairs.setEnabled(ready && !state.loading());
+        resetBoundaryWarpRequestedMoves.setEnabled(ready
+                && state.draft().isPresent() && !state.loading()
+                && !state.recheckSuggested());
         skipBoundaryWarpStage.setEnabled(manual && !state.loading());
         final boolean appliedBorder = hasAppliedBorder(model);
-        skipBoundaryWarpStage.setText(appliedBorder
-                ? "Keep applied border & continue"
-                : "Skip Border — keep current placement");
+        boundaryControlDensity.setEnabled(!appliedBorder && ready && !state.loading());
+        boundaryControlDensity.setToolTipText(appliedBorder
+                ? "The applied border mesh is retained. Undo or clear the warp before changing its initial density."
+                : "Starting number of editable points on each supported atlas side; 24 gives 48 total in a Full section. Existing authored points are preserved.");
+        resuggestBoundaryWarpPairs.setText("Snap & apply now");
+        previousBorderDraft.setVisible(!controller.archivedBoundaryWarpDraft().drafts().isEmpty());
+        skipBoundaryWarpStage.setText(stacked ? "Continue to Interior" : "Skip changes & continue");
+        if (stacked) skipBoundaryWarpStage.setEnabled(true);
         skipBoundaryWarpStage.setToolTipText(appliedBorder
                 ? "Continue to Interior with the applied border; discard only the pending Border edits. Atlas Undo still restores earlier applied changes."
                 : "Continue to Interior without applying the pending Border edits.");
         compactMeasured(skipBoundaryWarpStage);
-        calculateBoundaryWarp.setEnabled(ready && !state.loading()
-                && state.draft().stream().anyMatch(request -> request
-                        .matches().stream().filter(BoundaryFitMatch::included)
-                        .count() >= BoundaryWarpSolver
-                                .MINIMUM_INCLUDED_MATCHES));
-        applyBoundaryWarp.setEnabled(state.candidate().isPresent()
-                && !state.loading() && !state.dirty());
-        applyBoundaryWarp.setText("Apply border");
+        calculateBoundaryWarp.setEnabled(ready && controller.canCalculateBoundaryWarp());
+        applyBoundaryWarp.setEnabled(ready && controller.canApplyBoundaryWarp());
+        applyBoundaryWarp.setText("Apply warp");
         compactMeasured(applyBoundaryWarp);
-        cancelBoundaryWarp.setEnabled(state.active());
+        stopBoundaryWarp.setVisible(state.loading());
+        stopBoundaryWarp.setEnabled(state.loading());
+        stopBoundaryWarp.setToolTipText("Stop calculating and keep your requested points and applied alignment.");
+        cancelBoundaryWarp.setVisible(!state.loading());
+        cancelBoundaryWarp.setEnabled(state.active() && !state.loading());
+        cancelBoundaryWarp.setToolTipText("Discard only the pending Border draft and preview. The applied alignment stays fixed.");
+        compactMeasured(cancelBoundaryWarp);
         final boolean half = model.reviewState().content()
                 .reviewSectionMode() == ReviewSectionMode.HALF;
         includeOppositeHalfRemnant.setVisible(half);
@@ -1307,34 +1764,30 @@ public final class SwingReviewPanel extends JPanel
                         ? "Also expose local controls for the geometrically supported opposite-side tissue remnant"
                         : "No distributed opposite-side tissue remnant is supported by the current placement");
         final String draftMessage = state.message().orElse(
-                state.recheckSuggested()
-                        ? "Plane changed — recheck border pairs"
+                state.active() && state.recheckSuggested()
+                        ? "Border draft retained — preview it before applying changes"
                         : ready
                         ? "Optional: snap near cyan or place exact torn-edge points; clipping remains unchanged"
                         : "Confirm plane, orientation, crop, and Half laterality");
-        final String baseMessage = state.candidate().isPresent()
+        final String baseMessage = state.completePreview()
                 ? draftMessage + " — preview only; not installed until Apply"
                 : draftMessage;
-        final String message = state.safetyReport()
-                .map(report -> boundarySafetyText(report)
-                        + " — " + baseMessage)
-                .orElse(baseMessage);
-        final boolean rejected = state.safetyReport().isPresent()
-                && state.candidate().isEmpty();
-        final String visibleMessage = rejected
-                ? appliedBorder
-                        ? "New border changes were not applied. Keep the applied border to continue, or edit the pairs and calculate again."
-                        : "Border changes were not applied. Edit the pairs or adjust Setup, then calculate again."
+        final boolean rejected = state.previewFailed();
+        final String message = rejected
+                ? boundaryFailureGuidance(state)
+                : baseMessage;
+        final String visibleMessage = stacked ? ReviewController.STACKED_BORDER_STATUS : rejected
+                ? message + " The current atlas is unchanged."
                 : message;
         setWrappedLabelText(boundaryWarpStatus, wrappedHtml(visibleMessage));
-        boundaryWarpStatus.setToolTipText(message);
-        if (selectedBoundaryWarpMatchId != null
-                && state.drafts().stream()
-                .flatMap(request -> request.matches().stream())
-                .noneMatch(match -> match.id().equals(
-                        selectedBoundaryWarpMatchId))) {
-            selectedBoundaryWarpMatchId = null;
-        }
+        boundaryWarpStatus.setToolTipText(rejected
+                ? boundaryFailureDetails(state, model) : message);
+        renderBoundarySideStatus(boundaryWarpLeftStatus,
+                ManualHemisphereWarp2D.AtlasSide.LEFT, model);
+        renderBoundarySideStatus(boundaryWarpRightStatus,
+                ManualHemisphereWarp2D.AtlasSide.RIGHT, model);
+        selectedBoundaryWarpMatchIds.removeIf(id -> state.drafts().stream()
+                .flatMap(request -> request.matches().stream()).noneMatch(match -> match.id().equals(id)));
         updateBoundaryWarpSelectionButtons();
         updateBoundaryFitPanelVisibility();
     }
@@ -1342,12 +1795,37 @@ public final class SwingReviewPanel extends JPanel
     private static boolean hasAppliedBorder(final ReviewViewModel model) {
         return model != null && model.reviewState().content().hemisphereWarp()
                 .stream().flatMap(warp -> warp.controls().stream())
-                .anyMatch(control -> control.groupId().equals(
-                        BoundaryWarpSolver.GROUP_ID));
+                .anyMatch(control -> control.origin()
+                        == ManualWarpControlOrigin
+                                .ATLAS_TISSUE_BOUNDARY_PAIR);
+    }
+
+    private static boolean outerBorderLocked(final ReviewViewModel model) {
+        return model != null && (model.reviewState().content()
+                .outerBorderLocked() || hasAppliedBorder(model));
     }
 
     private static String boundarySafetyText(
             final ManualWarpSafetyReport report) {
+        if (isBetweenDotBorderGap(report)
+                && report.measuredValue().isPresent()
+                && report.threshold().isPresent()) {
+            final StringBuilder gap = new StringBuilder(
+                    "Between-dot border gap ")
+                    .append(String.format(Locale.ROOT, "%.2f preview px",
+                            report.measuredValue().getAsDouble()))
+                    .append("; fit tolerance ")
+                    .append(String.format(Locale.ROOT, "%.2f preview px",
+                            report.threshold().getAsDouble()));
+            report.affectedSide().ifPresent(side -> gap.append(" on atlas ")
+                    .append(side.name().toLowerCase(Locale.ROOT)));
+            report.meshLocation().ifPresent(location -> gap.append(" near preview (")
+                    .append(String.format(Locale.ROOT, "%.1f", location.x()))
+                    .append(", ")
+                    .append(String.format(Locale.ROOT, "%.1f", location.y()))
+                    .append(')'));
+            return gap.toString();
+        }
         final String gate = report.gate().name().toLowerCase(Locale.ROOT)
                 .replace('_', ' ');
         final StringBuilder text = new StringBuilder("Limiting ")
@@ -1372,6 +1850,238 @@ public final class SwingReviewPanel extends JPanel
                 .append(String.format(Locale.ROOT, "%.1f", location.y()))
                 .append(')'));
         return text.toString();
+    }
+
+    private static boolean isBetweenDotBorderGap(
+            final ManualWarpSafetyReport report) {
+        if (report.gate() != org.atlasalign.application.manual
+                .ManualWarpSafetyGate.UNKNOWN) {
+            return false;
+        }
+        final String detail = report.detail().toLowerCase(Locale.ROOT);
+        return detail.contains("between-dot border curve")
+                || detail.contains("border curve gap");
+    }
+
+    private static String boundaryFailureGuidance(
+            final BoundaryWarpViewState state) {
+        final String sides = boundaryFailureSideNames(state);
+        final String target = sides.isBlank() ? "the border preview"
+                : sides + " border preview";
+        return "New border changes were not applied — " + target
+                + " stopped. Adjust the affected dots, then preview again.";
+    }
+
+    private static String boundaryFailureSideNames(
+            final BoundaryWarpViewState state) {
+        return state.failedSides().stream()
+                .map(side -> "atlas "
+                        + side.name().toLowerCase(Locale.ROOT))
+                .collect(java.util.stream.Collectors.joining(" and "));
+    }
+
+    private static String boundaryFailureDetails(
+            final BoundaryWarpViewState state,
+            final ReviewViewModel model) {
+        final java.util.List<String> reports = java.util.stream.Stream.of(
+                        state.primary(), state.secondary())
+                .filter(side -> side.safetyReport().isPresent())
+                .map(side -> {
+                    final var report = side.safetyReport().orElseThrow();
+                    final String name = report.affectedSide()
+                            .or(() -> side.draft().map(
+                                    request -> request.targetSide()))
+                            .map(value -> "Atlas "
+                                    + value.name().toLowerCase(Locale.ROOT))
+                            .orElse("Border");
+                    return name + ": " + boundarySafetyText(report);
+                })
+                .toList();
+        final String failureMessage = state.message().orElse("");
+        final String installed = installedBoundaryDistortionDetails(model);
+        final String partialPreview = candidateBoundaryDistortionDetails(state);
+        return joinDetails(
+                reports.isEmpty() ? "" : "Measured safety check:\n"
+                        + String.join("\n", reports),
+                failureMessage,
+                partialPreview.isBlank() ? "" : "Other calculated side advisory flags:\n"
+                        + partialPreview,
+                installed.isBlank() ? "" : "Existing installed border advisory flags:\n"
+                        + installed);
+    }
+
+    private static String candidateBoundaryDistortionDetails(
+            final BoundaryWarpViewState state) {
+        return java.util.stream.Stream.of(state.primary(), state.secondary())
+                .flatMap(side -> side.candidate().stream())
+                .flatMap(candidate -> candidate.validatedWarp()
+                        .distortionWarnings().stream())
+                .distinct()
+                .map(SwingReviewPanel::boundaryDistortionWarningText)
+                .collect(java.util.stream.Collectors.joining("\n"));
+    }
+
+    private static String installedBoundaryDistortionDetails(
+            final ReviewViewModel model) {
+        final var warp = model.reviewState().content().hemisphereWarp()
+                .orElse(null);
+        if (warp == null || warp.controls().stream().noneMatch(control ->
+                control.groupId().equals(BoundaryWarpSolver.GROUP_ID))) {
+            return "";
+        }
+        return warp.distortionWarnings().stream()
+                .map(report -> report.affectedSide()
+                        .map(side -> "Atlas "
+                                + side.name().toLowerCase(Locale.ROOT) + ": ")
+                        .orElse("") + boundaryDistortionWarningText(report))
+                .collect(java.util.stream.Collectors.joining("\n"));
+    }
+
+    private static String joinDetails(final String... sections) {
+        return java.util.Arrays.stream(sections)
+                .filter(section -> section != null && !section.isBlank())
+                .collect(java.util.stream.Collectors.joining("\n\n"));
+    }
+
+    private void fitNewBoundaryFailureLocation(
+            final ReviewViewModel model) {
+        final String identity = model.boundaryWarp().loading() ? ""
+                : model.boundaryWarp().safetyReports().stream()
+                .filter(report -> report.meshLocation().isPresent())
+                .map(Object::toString)
+                .collect(java.util.stream.Collectors.joining("|"));
+        if (workflowStage == ReviewWorkflowStage.BORDER
+                && !identity.isBlank()
+                && !identity.equals(lastBoundaryFailureMarkerIdentity)) {
+            canvas.fitTissueView();
+        }
+        lastBoundaryFailureMarkerIdentity = identity;
+    }
+
+    private void renderBoundarySideStatus(final JLabel label,
+            final ManualHemisphereWarp2D.AtlasSide side,
+            final ReviewViewModel model) {
+        final BoundaryWarpSideState draft = java.util.stream.Stream.of(
+                        model.boundaryWarp().primary(), model.boundaryWarp().secondary())
+                .filter(value -> value.draft().map(request -> request.targetSide() == side).orElse(false))
+                .findFirst().orElse(null);
+        final String previewWarning = draft == null ? "" : candidateAreaWarning(draft, side);
+        final String progress = controller.boundaryWarpProgressStatus(side).orElse(null);
+        if (progress != null) {
+            final String text = progress + previewWarning + installedBoundaryWarning(model, side);
+            setWrappedLabelText(label, wrappedHtml(text));
+            label.setToolTipText(text);
+            return;
+        }
+        final String sideName = side == ManualHemisphereWarp2D.AtlasSide.LEFT
+                ? "Atlas left" : "Atlas right";
+        if (draft != null) {
+            final var request = draft.draft().orElseThrow();
+            final long included = request.matches().stream()
+                    .filter(BoundaryFitMatch::included).count();
+            final String text;
+            if (model.boundaryWarp().loading()) {
+                text = sideName + ": calculation running · " + included
+                        + "/" + request.matches().size() + " included";
+            } else if (draft.safetyReport().isPresent()) {
+                text = sideName
+                        + ": preview stopped · adjust these dots and preview again";
+            } else if (draft.candidate().isPresent()) {
+                final var candidate = draft.candidate().orElseThrow();
+                text = sideName + ": preview ready · " + included
+                        + " points · " + Math.round(candidate.safeStepFraction() * 100)
+                        + "% requested move";
+            } else {
+                text = sideName + ": draft · " + included + "/"
+                        + request.matches().size() + " included · calculate before Apply";
+            }
+            final String withWarning = text + previewWarning + installedBoundaryWarning(model, side);
+            setWrappedLabelText(label, wrappedHtml(withWarning));
+            label.setToolTipText(withWarning);
+            return;
+        }
+
+        final var warp = model.reviewState().content().hemisphereWarp().orElse(null);
+        if (warp == null || warp.controls().stream().noneMatch(control ->
+                control.atlasSide() == side && control.groupId().equals(BoundaryWarpSolver.GROUP_ID))) {
+            label.setText(sideName + ": no Border edits");
+            label.setToolTipText(sideName + " has no applied Border mesh or saved draft.");
+            return;
+        }
+        final var warnings = warp.distortionWarnings().stream()
+                .filter(report -> report.affectedSide().filter(side::equals).isPresent()).toList();
+        final String policy = warp.validationPolicy() == ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING
+                ? "flexible nonfolding" : "legacy bounded";
+        final String text = warnings.isEmpty()
+                ? sideName + ": applied · " + policy + " · no advisory distortion flags"
+                : sideName + ": applied · " + policy + " · advisory distortion: "
+                        + warnings.stream().map(SwingReviewPanel::boundaryDistortionWarningText)
+                                .collect(java.util.stream.Collectors.joining("; "));
+        setWrappedLabelText(label, wrappedHtml(text));
+        label.setToolTipText(text);
+    }
+
+    private static String candidateAreaWarning(final BoundaryWarpSideState draft,
+            final ManualHemisphereWarp2D.AtlasSide side) {
+        if (draft.candidate().isEmpty()) return "";
+        final var candidate = draft.candidate().orElseThrow();
+        final var warnings = candidate.validatedWarp().distortionWarnings().stream()
+                .filter(w -> w.affectedSide().filter(side::equals).isPresent() && w.meshLocation().isPresent())
+                .toList();
+        if (warnings.isEmpty()) return "";
+        // Prefer a direct stretching measurement when several flags describe the same mesh.
+        final var warning = warnings.stream().filter(w -> w.gate() ==
+                org.atlasalign.application.manual.ManualWarpSafetyGate.MAXIMUM_SINGULAR_VALUE)
+                .findFirst().orElse(warnings.get(0));
+        final var request = candidate.request();
+        return " · " + warning.detail() + " " + org.atlasalign.application.PreviewImageArea.describe(
+                warning.meshLocation().orElseThrow(), request.previewWidth(), request.previewHeight());
+    }
+
+    private static String installedBoundaryWarning(
+            final ReviewViewModel model,
+            final ManualHemisphereWarp2D.AtlasSide side) {
+        final var warp = model.reviewState().content().hemisphereWarp().orElse(null);
+        if (warp == null || warp.controls().stream().noneMatch(control ->
+                control.atlasSide() == side && control.groupId().equals(BoundaryWarpSolver.GROUP_ID))) {
+            return "";
+        }
+        final var warnings = warp.distortionWarnings().stream()
+                .filter(report -> report.affectedSide().filter(side::equals).isPresent()).toList();
+        return warnings.isEmpty() ? "" : " · installed advisory distortion: "
+                + warnings.stream().map(SwingReviewPanel::boundaryDistortionWarningText)
+                        .collect(java.util.stream.Collectors.joining("; "));
+    }
+
+    private static String boundaryDistortionWarningText(
+            final ManualWarpSafetyReport report) {
+        if (isBetweenDotBorderGap(report)
+                && report.measuredValue().isPresent()
+                && report.threshold().isPresent()) {
+            return "Between-dot border gap "
+                    + String.format(Locale.ROOT, "%.2f preview px",
+                            report.measuredValue().getAsDouble())
+                    + "; fit tolerance "
+                    + String.format(Locale.ROOT, "%.2f preview px",
+                            report.threshold().getAsDouble());
+        }
+        final String measureName = switch (report.gate()) {
+            case DETERMINANT -> "Strong compression: area ratio ";
+            case MINIMUM_SINGULAR_VALUE -> "Directional compression: minimum stretch ratio ";
+            case MAXIMUM_SINGULAR_VALUE -> "Local stretching: maximum stretch ratio ";
+            case ANISOTROPY -> "Unequal stretching: anisotropy ";
+            case DISPLACEMENT -> "Large displacement: pixel distance ";
+            default -> report.detail().isBlank() ? "Advisory distortion measurement "
+                    : report.detail() + ": ";
+        };
+        if (report.measuredValue().isEmpty() || report.threshold().isEmpty()) {
+            return report.detail().isBlank() ? measureName.trim() : report.detail();
+        }
+        return measureName + String.format(Locale.ROOT, "%.3f",
+                report.measuredValue().getAsDouble())
+                + "; warning threshold " + String.format(Locale.ROOT, "%.3f", report.threshold().getAsDouble())
+                + report.meshLocation().map(point -> String.format(Locale.ROOT,
+                        " near preview (%.0f, %.0f)", point.x(), point.y())).orElse("");
     }
 
     private void renderStructureAdjustment(
@@ -1474,26 +2184,18 @@ public final class SwingReviewPanel extends JPanel
         compactMeasured(includeBoundaryFitMatch);
     }
 
-    private BoundaryFitMatch selectedBoundaryWarpMatch() {
-        if (latestModel == null || selectedBoundaryWarpMatchId == null) {
-            return null;
-        }
-        return latestModel.boundaryWarp().drafts().stream()
-                .flatMap(request -> request.matches().stream())
-                .filter(match -> match.id().equals(
-                        selectedBoundaryWarpMatchId))
-                .findFirst().orElse(null);
-    }
-
     private void updateBoundaryWarpSelectionButtons() {
-        final BoundaryFitMatch match = selectedBoundaryWarpMatch();
-        final boolean enabled = match != null && latestModel != null
-                && !latestModel.boundaryWarp().loading();
-        includeBoundaryWarpMatch.setEnabled(enabled);
+        final java.util.List<BoundaryFitMatch> matches = latestModel == null ? java.util.List.of()
+                : latestModel.boundaryWarp().drafts().stream().flatMap(request -> request.matches().stream())
+                        .filter(match -> selectedBoundaryWarpMatchIds.contains(match.id())).toList();
+        final boolean enabled = !matches.isEmpty() && !latestModel.boundaryWarp().loading();
+        includeBoundaryWarpMatch.setEnabled(enabled && matches.stream().anyMatch(BoundaryFitMatch::included));
+        restoreBoundaryWarpMatches.setEnabled(enabled && matches.stream().anyMatch(match -> !match.included()));
         removeBoundaryWarpMatch.setEnabled(enabled);
-        includeBoundaryWarpMatch.setText(match != null && match.included()
-                ? "Ignore selected" : "Use selected");
-        compactMeasured(includeBoundaryWarpMatch);
+        final String count = matches.isEmpty() ? "No points selected"
+                : matches.size() + (matches.size() == 1 ? " point selected" : " points selected");
+        setWrappedLabelText(boundarySelectionCount, wrappedHtml(count
+                + "<br>Click a dot; hold Shift, ⌘ or Ctrl to select more.", 260));
     }
 
     private void updateBoundaryFitPanelVisibility() {
@@ -1513,7 +2215,8 @@ public final class SwingReviewPanel extends JPanel
                 && latestModel.boundaryFit().active()) {
             controller.cancelBoundaryFit();
         }
-        if (!updating && latestModel != null
+        if (!updating && workflowStage == ReviewWorkflowStage.BORDER
+                && latestModel != null
                 && latestModel.boundaryWarp().active()) {
             controller.cancelBoundaryWarp();
         }
@@ -1531,6 +2234,9 @@ public final class SwingReviewPanel extends JPanel
 
     @Override
     public void reviewClosed() {
+        manualRoiEditor.closeBackgroundTasks();
+        canvas.dispose();
+        calculationTimer.stop();
         planeSliderTimer.stop();
         guidedManualPanel = null;
         if (exportPanel != null) {
@@ -1550,55 +2256,84 @@ public final class SwingReviewPanel extends JPanel
         hemisphereUnsure.setText("?");
 
         final JPanel setup = scrollableVerticalPanel();
+        final JPanel tissueCropControls = section("Section outline",
+                wrappedLabel("Keep the tissue you want to align. Leave debris outside; use Ignore damaged edge in Border for tears."),
+                actionGrid(resuggestBoundary, editSectionOutline),
+                compactRow(new JLabel("Drawing mode"), sectionOutlineMode),
+                actionGrid(drawTissueCrop),
+                actionGrid(finishTissueCrop, cancelTissueCropDraw, undoSectionOutline),
+                tissueCropDrawStatus,
+                wrappedLabel("The section outline guides alignment. Anatomical ROIs determine exported regions."));
+        tissueCropControls.setName("tissueCropControls");
+        tissueCropControls.add(WorkflowHelp.link(this, "outlining"));
+        tissueCropControls.add(WorkflowHelp.firstUseHint("outlining", "Outline first: include tissue, leave debris outside. Your unfinished outline is kept when you change steps."));
+        setup.add(tissueCropControls);
         setup.add(section("Place the atlas",
-                wrappedLabel("Drag the orange atlas to move it. Use square handles to resize; the round handle rotates."),
-                makeAtlasUpright));
+                compactRow(autoFitSection, cancelSetupFit, makeAtlasUpright), setupFitStatus,
+                wrappedLabel("Auto-fit matches the cyan outline.", 260),
+                precisionPlacementControls()));
+        autoFitSection.setName("autoFitSection");
+        autoFitSection.setToolTipText("Fit the current atlas plane to the cyan outline, or draw a section polygon below. AP, tilt and Direct/Reflected stay fixed. Undo restores the placement.");
+        cancelSetupFit.setName("cancelSetupFit");
         makeAtlasUpright.setName("makeAtlasUpright");
         makeAtlasUpright.setToolTipText(
                 "Remove rotation and skew while keeping the atlas centre and size. Use Atlas Undo to restore.");
         sectionMode.setToolTipText(
-                "Full: both sides. Half: the confirmed side, with an optional supported remnant. Disjoined: two independent atlas halves.");
+                "Full: both sides. Half: fit the detected image half, with optional supported remnant. Anatomical laterality remains separate. Disjoined: two independent atlas halves.");
         setup.add(section("Section and orientation",
-                new JLabel("Section type"), sectionMode,
+                compactRow(new JLabel("Section"), sectionMode),
                 compactRow(orientationDirect, orientationReflected),
-                new JLabel("Active atlas side"),
-                compactRow(activeAtlasLeft, activeAtlasRight),
-                new JLabel("Visible side for Half"),
-                compactRow(hemisphereLeft, hemisphereRight,
-                        hemisphereUnsure)));
+                compactRow(new JLabel("Active atlas side"),
+                        activeAtlasLeft, activeAtlasRight),
+                compactRow(new JLabel("Visible side for Half"),
+                        hemisphereLeft, hemisphereRight, hemisphereUnsure),
+                halfFitSideSuggestion));
+        halfFitSideSuggestion.setName("halfFitSideSuggestion");
+        halfFitSideSuggestion.setVisible(false);
         setupAtlasBrowser = new AtlasGuideBrowser(controller.atlasHierarchy(),
                 acronym -> selectTarget(acronym, false));
         setupAtlasBrowser.setName("setupAtlasGuideBrowser");
-        setup.add(section("Plane",
-                new JLabel("Quick anatomy guide"),
+        setupPlaneOrigin.setName("setupPlaneOrigin");
+        setupAtlasBrowser.setToolTipText(
+                "Quick anatomy guide: search the Allen hierarchy by name or acronym.");
+        levelSlider.setToolTipText("Choose the atlas slice along the front-to-back axis. Check internal structures as well as the outer outline.");
+        sagittalTiltSlider.setToolTipText("Change the cutting angle across the atlas left-to-right direction. This selects an oblique atlas slice; it is separate from rotating the 2D overlay.");
+        horizontalTiltSlider.setToolTipText("Change the cutting angle across the atlas top-to-bottom direction. This selects an oblique atlas slice; it is separate from rotating the 2D overlay.");
+        leftRightTiltValue.setName("leftRightCuttingTilt"); topBottomTiltValue.setName("topBottomCuttingTilt");
+        tiltLabel.setName("leftRightCuttingTiltLabel"); horizontalTiltLabel.setName("topBottomCuttingTiltLabel");
+        leftRightTiltValue.setEditor(new JSpinner.NumberEditor(leftRightTiltValue, "0.0"));
+        topBottomTiltValue.setEditor(new JSpinner.NumberEditor(topBottomTiltValue, "0.0"));
+        leftRightTiltValue.setToolTipText("Left–right cutting tilt (legacy sagittal angle), in degrees. Selects an oblique atlas plane; source pixels stay fixed.");
+        topBottomTiltValue.setToolTipText("Top–bottom cutting tilt (legacy horizontal angle), in degrees. Selects an oblique atlas plane; source pixels stay fixed.");
+        cuttingPlaneHelp.setName("checkCuttingPlane"); returnToCci.setName("returnToCci"); returnToCci.setVisible(false);
+        cuttingPlaneGuide = section("Compare intact anatomical landmarks",
+                statusSection("1. Compare corpus callosum, hippocampus and anterior commissure. Look across both sides and from top to bottom.\n2. Adjust level and cutting tilt until the atlas landmarks agree. Image rotation is a separate placement tool.\n3. Return to CCI and record whether the sides are suitable for comparison. Angles alone cannot establish this."),
+                actionGrid(button("Corpus callosum", () -> selectTarget("cc", false)),
+                        button("Hippocampus", () -> selectTarget("HPF", false)),
+                        button("Anterior commissure", () -> setupAtlasBrowser.searchFor("anterior commissure"))),
+                cuttingPlaneDiagram,
+                statusSection("DeepSlice can suggest the initial level and angles when opening a section. Inspect its estimate against intact anatomy; manual controls remain available. This does not correct tissue loss for tilt."),
+                new JLabel("Compare intact structures on both sides before using a reflected reference."));
+        cuttingPlaneGuide.setName("cuttingPlaneGuide"); cuttingPlaneGuide.setVisible(false);
+        cuttingPlaneHelp.addActionListener(event -> { cuttingPlaneGuide.setVisible(cuttingPlaneHelp.isSelected()); revalidate(); });
+        returnToCci.addActionListener(event -> {
+            final Runnable action = cuttingPlaneReturn;
+            cuttingPlaneReturn = null; returnToCci.setVisible(false); analysisReturnRail.setVisible(false);
+            if (beforePlaneCheck != null) setWorkflowStage(beforePlaneCheck, false);
+            if (action != null) action.run();
+        });
+        leftRightTiltValue.addChangeListener(event -> { if (!updating) controller.setSagittalTiltDegrees(((Number) leftRightTiltValue.getValue()).doubleValue()); });
+        topBottomTiltValue.addChangeListener(event -> { if (!updating) controller.setHorizontalTiltDegrees(((Number) topBottomTiltValue.getValue()).doubleValue()); });
+        setup.add(section("Atlas slice and cutting angle",
+                setupPlaneOrigin,
                 setupGuideSearch,
                 setupAtlasBrowser,
                 levelLabel, levelSlider,
-                tiltLabel, sagittalTiltSlider,
-                horizontalTiltLabel, horizontalTiltSlider,
+                compactRow(tiltLabel, leftRightTiltValue), sagittalTiltSlider,
+                compactRow(horizontalTiltLabel, topBottomTiltValue), horizontalTiltSlider,
+                cuttingPlaneHelp, cuttingPlaneGuide,
                 button("Reset to coronal plane",
                         controller::resetAtlasPlaneTilt)));
-        final JCheckBox cropDisclosure = new JCheckBox("Edit tissue crop…");
-        cropDisclosure.setName("showTissueCropControls");
-        cropDisclosure.setToolTipText(
-                "Optional: adjust the cyan tissue boundary. This does not move the orange atlas.");
-        final JPanel tissueCropControls = section("Tissue crop",
-                actionGrid(resuggestBoundary, drawTissueCrop,
-                        finishTissueCrop, cancelTissueCropDraw),
-                tissueCropDrawStatus);
-        tissueCropControls.setName("tissueCropControls");
-        tissueCropControls.setVisible(false);
-        cropDisclosure.addActionListener(event -> {
-            if (canvas.tissueSupportTracing() && !cropDisclosure.isSelected()) {
-                cropDisclosure.setSelected(true);
-            }
-            tissueCropControls.setVisible(cropDisclosure.isSelected());
-            setup.revalidate();
-            setup.repaint();
-        });
-        setup.add(cropDisclosure);
-        setup.add(tissueCropControls);
-
         final JPanel placement = scrollableVerticalPanel();
         placement.add(statusSection(
                 "Choose a numbered amber atlas point on the right, then its matching cyan tissue-border point on the left."));
@@ -1613,39 +2348,80 @@ public final class SwingReviewPanel extends JPanel
         placement.add(boundaryFitPanel);
 
         final JPanel border = scrollableVerticalPanel();
-        boundaryWarpPanel = section("Dense outer-border warp",
-                new JLabel("Points per supported side"),
-                boundaryControlDensity,
-                includeOppositeHalfRemnant,
-                actionGrid(suggestBoundaryWarpPairs,
-                        skipBoundaryWarpStage),
-                resuggestBoundaryWarpPairs,
-                actionGrid(includeBoundaryWarpMatch,
-                        removeBoundaryWarpMatch),
-                new JLabel(wrappedHtml(
-                        "Ignore keeps a point in the draft for later reuse; Delete removes it until Re-suggest.")),
-                calculateBoundaryWarp,
-                actionGrid(applyBoundaryWarp, cancelBoundaryWarp),
-                boundaryWarpStatus);
+        boundaryWarpPanel = section("Fit the atlas border",
+                wrappedLabel(
+                        "Check the automatic preview, adjust any dots, then apply. Deep internal atlas outlines stay fixed. Correct large placement errors in Outline &amp; plane first. Source pixels stay unchanged.<br><b>Green:</b> preview · <b>Orange:</b> applied atlas<br><b>Cyan:</b> section outline and target dots", 260),
+                wrappedLabel("Full sections allow 2 preview pixels between dots. This also applies to automatic dots on a hand-edited half-section outline. Target dots stay exact.", 260),
+                section("1. Check and apply",
+                        suggestBoundaryWarpPairs,
+                        wrappedLabel("Drag dots to correct the fit. Preview recalculates all sides; Apply keeps the result as one Atlas Undo step.", 260),
+                        actionGrid(calculateBoundaryWarp, applyBoundaryWarp),
+                        boundaryWarpLeftStatus, boundaryWarpRightStatus,
+                        boundaryWarpStatus, stopBoundaryWarp, cancelBoundaryWarp),
+                section("Automatic shortcut",
+                        resuggestBoundaryWarpPairs,
+                        wrappedLabel("Snap places untouched included dots on cyan and applies a valid complete result immediately. Usually it keeps manually placed targets and exclusions fixed. If a tiny midline correction would move a target, it stages the proposal for you to inspect and Apply.", 260)),
+                section("Adjust the points",
+                        new JLabel("Starting points per side"),
+                        boundaryControlDensity,
+                        wrappedLabel("24 per side means 48 total for a Full section. More points give finer manual control.", 260),
+                        includeOppositeHalfRemnant,
+                        resetBoundaryWarpRequestedMoves,
+                        wrappedLabel("Reset returns targets to the applied atlas outline. The applied warp is kept.", 260),
+                        boundarySelectionCount,
+                        actionGrid(includeBoundaryWarpMatch, restoreBoundaryWarpMatches, removeBoundaryWarpMatch),
+                        wrappedLabel("<b>Exclude:</b> keep the dot visible, but stop fitting it and the neighboring segments.<br><b>Include:</b> use the dot again. Segments need both end dots included.<br><b>Remove:</b> hide the dot and release its neighboring segments.", 260)),
+                section("Continue without pending changes",
+                        skipBoundaryWarpStage,
+                        wrappedLabel("Discard pending edits and go to Interior. Your applied alignment is kept.", 260)),
+                previousBorderDraft);
         border.add(boundaryWarpPanel);
 
         final JPanel interior = scrollableVerticalPanel();
-        interior.add(section("Interior refinement",
-                new JLabel("Grid density"),
-                gridControlDensity,
-                actionGrid(seedAtlasRightHandles, skipInteriorStage),
+        interior.add(section("Interior points",
+                new JLabel("Dots per side"),
+                interiorDotDensity,
+                updateInteriorDots,
                 addInteriorPoint,
-                wrappedLabel("Each drag updates the warp. Apply & continue keeps it and hides the points. Atlas Undo reverses edits."),
+                cancelInteriorCalculation,
+                interiorDotStatus,
+                interiorActionStatus,
+                wrappedLabel(
+                        "Drag either side's dots to adjust the interior. Add dot, then click inside a supported atlas side; its side is inferred from the click. Use Escape or Cancel add before placing it. Use Undo or Redo in the footer to revise an installed change."),
                 applyInteriorStage,
-                resetWarpSide,
-                clearLocalWarp));
+                advancedInteriorDisclosure,
+                advancedInteriorControls = verticalPanel()));
+        applyInteriorStage.setVisible(false);
+        cancelInteriorCalculation.setVisible(false);
+        landmarkControls = landmarkForm();
+        landmarkControls.setName("landmarkControls");
+        landmarkControls.setVisible(false);
+        landmarksMode = button("Landmarks", this::activateLandmarkMode);
+        landmarksMode.setName("landmarksMode");
+        localMode = button("Local points", this::activateLocalPointsMode);
+        advancedInteriorDisclosure.setName("advancedInteriorDisclosure");
+        advancedInteriorControls.setVisible(false);
+        advancedInteriorControls.add(section("Point controls",
+                pinInteriorPoint, releaseInteriorPoint));
+        advancedInteriorControls.add(section("Other editing modes",
+                compactRow(localMode, landmarksMode), landmarkControls));
+        advancedInteriorDisclosure.addActionListener(event ->
+                setAdvancedInteriorExpanded(
+                        advancedInteriorDisclosure.isSelected()));
 
         final JPanel structure = scrollableVerticalPanel();
+        batchRegionTargets.setVisible(false);
+        structure.add(batchRegionTargets);
         structure.add(section("Atlas guide",
                 wrappedLabel("Select one structure to display and copy"),
                 guideSearch,
-                new AtlasGuideBrowser(controller.atlasHierarchy(),
+                roiAtlasBrowser = new AtlasGuideBrowser(controller.atlasHierarchy(),
                         acronym -> selectTarget(acronym, false))));
+        structure.add(WorkflowHelp.link(this, "regions"));
+        structure.add(WorkflowHelp.firstUseHint("regions", "Type a name or acronym, then choose a suggestion. Parent regions include their descendants."));
+        setupGuideSearch.setVisible(false); guideSearch.setVisible(false);
+        setupAtlasBrowser.setPreferenceChangeListener(() -> synchronizeBrowserPreferences(setupAtlasBrowser));
+        roiAtlasBrowser.setPreferenceChangeListener(() -> synchronizeBrowserPreferences(roiAtlasBrowser));
         structure.add(manualRoiEditor);
         final JToggleButton legacyStructure = new JToggleButton(
                 "Advanced Structure…");
@@ -1686,14 +2462,18 @@ public final class SwingReviewPanel extends JPanel
         structure.add(legacyStructurePanel);
 
         final JPanel review = scrollableVerticalPanel();
+        final JPanel advancedAtlasExport = section("Advanced atlas-projected export",
+                refineManually, warnings, acceptance, errorStatus,
+                button("Continue to atlas-region export…", this::acceptAndOpenExport));
+        advancedAtlasExport.setName("advancedAtlasExportControls");
+        advancedAtlasExport.setVisible(false);
         review.add(manualRoiEditor.compactReviewPanel(
                 () -> setWorkflowStage(ReviewWorkflowStage.STRUCTURE),
-                this::acceptAndOpenExport));
-        review.add(section("Advanced atlas-projected export",
-                refineManually,
-                warnings,
-                acceptance,
-                errorStatus));
+                () -> {
+                    advancedAtlasExport.setVisible(!advancedAtlasExport.isVisible());
+                    review.revalidate(); review.repaint();
+                }));
+        review.add(advancedAtlasExport);
 
         suggestBoundaryFit.setToolTipText(
                 "Start or resume numbered atlas matching; nearby tissue clicks snap to cyan and farther clicks stay exact");
@@ -1708,23 +2488,37 @@ public final class SwingReviewPanel extends JPanel
         removeBoundaryFitMatch.setToolTipText(
                 "Clear the selected tissue endpoint and match it again");
         suggestBoundaryWarpPairs.setToolTipText(
-                "Prepare or resume editable outer-border points; nothing is applied automatically");
+                "Prepare or resume editable border dots and a preview. Drag a dot to correct its target; Preview warp recalculates, then Apply warp commits the result.");
         resuggestBoundaryWarpPairs.setToolTipText(
-                "Replace the current outer-border draft at the selected density; nothing is applied automatically");
+                "Snap untouched included dots to cyan and apply a valid complete result as one Atlas Undo step. Usually it keeps manually placed targets and exclusions fixed. If a tiny midline-crossing correction would move a target, Snap stages the proposal for inspection and explicit Apply instead of applying it immediately. Fine cyan edge detail between dots is not chased.");
+        resetBoundaryWarpRequestedMoves.setToolTipText(
+                "Discard pending point moves and return dots to the current atlas border. The applied warp stays fixed.");
         skipBoundaryWarpStage.setToolTipText(
                 "Discard any Border draft, keep the installed warp, and continue without a review revision");
         calculateBoundaryWarp.setToolTipText(
-                "Run one audited nonlinear solve after all draft point edits are complete");
+                "Recalculate a preview for every supported side using your current targets. This does not apply the warp.");
         skipInteriorStage.setToolTipText(
                 "Discard only an unfinished Interior canvas gesture, keep every installed placement and warp, and continue without a review revision");
+        interiorDotDensity.setToolTipText(
+                "Number of regular interior dots to place on each supported anatomical side");
+        updateInteriorDots.setToolTipText(
+                "Replace the regular interior dots on both supported sides; user-placed dots remain");
+        addInteriorPoint.setToolTipText(
+                "Click once inside a supported atlas side to add a dot there. Side is inferred from the click; Escape or Cancel add cancels placement.");
+        cancelInteriorCalculation.setToolTipText(
+                "Stop the pending Interior calculation and keep the installed warp unchanged");
+        applyInteriorStage.setToolTipText(
+                "Continue to Draw ROIs. Interior drags are already applied and can be undone from the footer.");
         applyBoundaryWarp.setToolTipText(
-                "Install the safe boundary-band deformation as one undoable review revision");
+                "Apply the complete valid preview for all supported sides together. Atlas Undo restores the previous alignment.");
         includeBoundaryWarpMatch.setToolTipText(
-                "Ignore or reuse the selected point without deleting it from the draft");
+                "Keep selected dots visible, but stop fitting them and the outline segments on either side. Include selected points reverses this.");
+        restoreBoundaryWarpMatches.setToolTipText(
+                "Use the selected excluded dots in the next preview. A neighboring outline segment is fitted only when both its end dots are included.");
         removeBoundaryWarpMatch.setToolTipText(
-                "Delete the selected point from this draft; Re-suggest restores the generated set");
+                "Hide selected dots from this draft and release their neighboring outline segments. Automatic snapping preserves these exclusions.");
         boundaryControlDensity.setSelectedItem(24);
-        gridControlDensity.setSelectedItem(48);
+        interiorDotDensity.setSelectedItem(24);
         structureControlDensity.setSelectedItem(48);
         structureRoiSize.setMajorTickSpacing(50);
         structureRoiSize.setPaintTicks(true);
@@ -1745,7 +2539,8 @@ public final class SwingReviewPanel extends JPanel
         skipStructureStage.setToolTipText(
                 "Discard the transient Structure request, keep installed geometry, and continue without a revision");
         updateBoundaryWarpButtonLabel();
-        gridControlDensity.setName("gridControlDensity");
+        interiorDotDensity.setName("gridControlDensity");
+        updateInteriorDots.setName("setInteriorGridControls");
         boundaryControlDensity.setName("boundaryControlDensity");
         structureControlDensity.setName("structureControlDensity");
         structureRoiSize.setName("structureRoiSize");
@@ -1780,22 +2575,43 @@ public final class SwingReviewPanel extends JPanel
         includeBoundaryFitMatch.setName("toggleSelectedBoundaryFitMatch");
         suggestBoundaryWarpPairs.setName("suggestBoundaryWarpPairs");
         resuggestBoundaryWarpPairs.setName("resuggestBoundaryWarpPairs");
+        resetBoundaryWarpRequestedMoves.setName("resetBoundaryWarpRequestedMoves");
         skipBoundaryWarpStage.setName("skipBoundaryWarpStage");
         skipInteriorStage.setName("skipInteriorStage");
         calculateBoundaryWarp.setName("calculateBoundaryWarpPreview");
         applyBoundaryWarp.setName("applyBoundaryWarp");
         boundaryWarpStatus.setName("boundaryWarpStatus");
+        boundaryWarpLeftStatus.setName("boundaryWarpLeftStatus");
+        boundaryWarpRightStatus.setName("boundaryWarpRightStatus");
         cancelBoundaryWarp.setName("cancelBoundaryWarp");
+        stopBoundaryWarp.setName("stopBoundaryWarp");
         includeBoundaryWarpMatch.setName("toggleSelectedBoundaryWarpMatch");
+        restoreBoundaryWarpMatches.setName("includeSelectedBoundaryWarpMatches");
+        removeBoundaryWarpMatch.setName("deleteSelectedBoundaryWarpMatches");
+        boundarySelectionCount.setName("boundarySelectionCount");
         includeOppositeHalfRemnant.setName(
                 "includeOppositeHalfRemnant");
         seedAtlasLeftHandles.setName("setStructureControls");
         clearSelectedStructure.setName("clearSelectedStructureControls");
-        seedAtlasRightHandles.setName("setInteriorGridControls");
+        clearLocalWarp.setName("clearInternalWarp");
+        fitLandmarks.setName("fitLandmarksSimilarity");
+        fitLandmarksAffine.setName("fitLandmarksAffine");
+        fitLandmarksLocalWarp.setName("fitLandmarksLocalWarp");
         addInteriorPoint.setName("addInteriorPoint");
-        resetWarpSide.setName("resetWarpSide");
+        cancelInteriorCalculation.setName("cancelInteriorCalculation");
+        pinInteriorPoint.setName("pinInteriorPoint");
+        releaseInteriorPoint.setName("releaseInteriorPoint");
+        interiorDotStatus.setName("interiorDotStatus");
+        interiorActionStatus.setName("interiorActionStatus");
+        pinInteriorPoint.setToolTipText(
+                "Keep the selected Interior point at its current position during other edits");
+        releaseInteriorPoint.setToolTipText(
+                "Let the selected Interior point move with the deformation; current shape stays fixed until the next edit");
         sectionMode.setName("reviewSectionMode");
         tissueClipping.setName("displayTissueClipping");
+        tissueClipping.setToolTipText(
+                "Limit atlas guides and atlas-region exports to the cyan tissue boundary. "
+                + "Turn off if detection misses tissue. Alignment and drawn ROIs stay fixed; Atlas Undo restores this setting.");
         editTissueCrop.setName("editTissueCrop");
         showDisplacementLines.setName("displayDisplacementLines");
         guideThickness.setName("displayGuideThickness");
@@ -1809,8 +2625,12 @@ public final class SwingReviewPanel extends JPanel
                 "workflowStage2Scroll"), "2");
         stageInspector.add(namedVerticalScroll(interior,
                 "workflowStage3Scroll"), "3");
-        stageInspector.add(namedVerticalScroll(structure,
-                "workflowStage4Scroll"), "4");
+        final JPanel roiWorkspace = new JPanel(new BorderLayout(0, 4));
+        roiWorkspace.setName("manualRoiWorkspace");
+        roiWorkspace.add(manualRoiEditor.fixedSelectionControls(), BorderLayout.NORTH);
+        roiWorkspace.add(namedVerticalScroll(structure,
+                "workflowStage4Scroll"), BorderLayout.CENTER);
+        stageInspector.add(roiWorkspace, "4");
         stageInspector.add(namedVerticalScroll(review,
                 "workflowStage5Scroll"), "5");
         stageInspectorCards.show(stageInspector, "0");
@@ -1870,41 +2690,98 @@ public final class SwingReviewPanel extends JPanel
                 "Start local refinement and install 24 grid points per supported atlas side");
         borderTool.setToolTipText(
                 "Pair the atlas exterior to the cyan tissue border by clicking or dragging endpoints");
-        final JPanel stepRail = compactToolbarRow();
-        stepRail.setName("alignmentStepRail");
+        final JPanel workflowRail = compactToolbarRow();
+        workflowRail.setName("simpleWorkflowRail");
+        workflowRail.add(new JLabel("Open ✓  →"));
+        alignWorkflowButton.setName("alignWorkflow");
+        alignWorkflowButton.addActionListener(event -> setWorkflowStage(ReviewWorkflowStage.SETUP_AND_PLANE));
+        workflowRail.add(compactMeasured(alignWorkflowButton));
+        workflowRail.add(new JLabel("→"));
+        alignStepRail.setName("alignmentStepRail");
         for (int index = 0; index < workflowStepButtons.length; index++) {
             final JButton step = workflowStepButtons[index];
             step.setName("workflowStep" + index);
             step.setMargin(new Insets(3, 7, 3, 7));
             compactMeasured(step);
-            stepRail.add(step);
-            if (index == ReviewWorkflowStage.MATCH.index()) {
-                // Keep a programmatic/accessibility endpoint for legacy test
-                // harnesses while removing Advanced Match from the normal
-                // visual workflow rail.
-                step.setVisible(false);
+            if (index <= ReviewWorkflowStage.INTERIOR.index()) alignStepRail.add(step);
+            else {
+                workflowRail.add(step);
+                if (index == ReviewWorkflowStage.STRUCTURE.index()) workflowRail.add(new JLabel("→"));
             }
+            if (index == ReviewWorkflowStage.MATCH.index()) step.setVisible(false);
         }
-        canvasToolbar.add(stepRail);
-        interactionToolbar.add(compactMeasured(panTool));
-        interactionToolbar.add(compactMeasured(
-                button("Zoom −", canvas::zoomTissueOut)));
-        interactionToolbar.add(compactWidth(
-                button("Fit", this::fitCurrentWorkflowView), 44));
-        interactionToolbar.add(compactMeasured(
-                button("Zoom +", canvas::zoomTissueIn)));
+        canvasToolbar.add(workflowRail);
+        sectionNavigation.setName("batchSectionNavigation");
+        sectionNavigation.setVisible(false);
+        canvasToolbar.add(sectionNavigation);
+        analysisReturnRail.setName("analysisReturnRail");
+        analysisReturnRail.add(returnToCci);
+        analysisReturnRail.setVisible(false);
+        canvasToolbar.add(analysisReturnRail);
+        canvasToolbar.add(alignStepRail);
+        interactionToolbar.add(displayOnly(compactMeasured(panTool), "temporaryPanTool"));
+        interactionToolbar.add(displayOnly(compactMeasured(button("Zoom −", canvas::zoomTissueOut)), "viewportZoomOut"));
+        interactionToolbar.add(displayOnly(compactMeasured(button("Fit", this::fitCurrentWorkflowView)), "viewportFit"));
+        interactionToolbar.add(displayOnly(compactMeasured(button("Zoom +", canvas::zoomTissueIn)), "viewportZoomIn"));
         final JPanel opacity = new JPanel(new BorderLayout(2, 0));
         opacity.setPreferredSize(new Dimension(132, 30));
         opacity.add(new JLabel("Overlay"), BorderLayout.WEST);
         opacity.add(overlayOpacity, BorderLayout.CENTER);
-        interactionToolbar.add(opacity);
+        interactionToolbar.add(displayOnly(opacity, "viewportOpacity"));
+        interactionToolbar.add(compactWidth(tissueClipping,
+                tissueClipping.getPreferredSize().width));
         compactMeasured(viewOptions);
         interactionToolbar.add(viewOptions);
         workflowGuide.setName("workflowGuide");
         workflowGuide.setToolTipText(
                 "Open a step-by-step guide for the fast review workflow");
-        interactionToolbar.add(compactMeasured(workflowGuide));
+        interactionToolbar.add(displayOnly(compactMeasured(workflowGuide), "workflowGuide"));
         canvasToolbar.add(interactionToolbar);
+        final JPanel inspectionRow = compactToolbarRow();
+        inspectionRow.setName("pointSelectionAndInspector");
+        selectDotsTool.setName("selectDotsTool");
+        selectDotsTool.setToolTipText("Drag a rectangle around dots; Shift / Command adds. Drag a selected dot to move the group. Escape clears.");
+        inspectRegionsTool.setName("inspectRegionsTool");
+        inspectRegionsTool.setToolTipText("Hover for an atlas region name. Click to keep its guide; Clear guide removes it. This does not edit your ROIs.");
+        selectDotsTool.addActionListener(event -> {
+            if (selectDotsTool.isSelected()) {
+                inspectRegionsTool.setSelected(false); canvas.setRegionInspectionEnabled(false);
+                panTool.setSelected(false); restoreCanvasStageTool();
+            }
+            canvas.setBoxSelectionEnabled(selectDotsTool.isSelected());
+        });
+        inspectRegionsTool.addActionListener(event -> {
+            if (inspectRegionsTool.isSelected()) {
+                selectDotsTool.setSelected(false); canvas.setBoxSelectionEnabled(false);
+                panTool.setSelected(false); restoreCanvasStageTool();
+            }
+            canvas.setRegionInspectionEnabled(inspectRegionsTool.isSelected());
+        });
+        inspectionRow.add(compactMeasured(selectDotsTool));
+        inspectionRow.add(displayOnly(compactMeasured(inspectRegionsTool), "inspectRegionsTool"));
+        clearGuide.setName("clearAtlasGuide");
+        clearGuide.setToolTipText("Remove the selected atlas guide. Your drawn ROIs, alignment and export choices stay unchanged.");
+        clearGuide.addActionListener(event -> runCanvasEdit("Guide not cleared", controller::clearSelectedAtlasRegion));
+        inspectionRow.add(displayOnly(compactMeasured(clearGuide), "clearAtlasGuide"));
+        final JLabel gestureHelp = new JLabel("Hover: name · Click: keep guide");
+        gestureHelp.setFont(gestureHelp.getFont().deriveFont(11f)); inspectionRow.add(gestureHelp);
+        canvasToolbar.add(inspectionRow);
+        calculationBar.setName("calculationProgress"); calculationBar.setStringPainted(true);
+        calculationBar.setPreferredSize(new Dimension(210, 22));
+        calculationBar.setToolTipText("How much calculation work is complete. This does not measure anatomical accuracy or predict the time remaining.");
+        calculationDetail.setName("calculationProgressDetail");
+        calculationRow.add(calculationBar, BorderLayout.WEST);
+        calculationRow.add(calculationDetail, BorderLayout.CENTER);
+        cancelCalculation.setName("cancelCalculation");
+        cancelCalculation.setToolTipText("Stop this calculation. Keep the previous alignment and your requested points.");
+        cancelCalculation.addActionListener(event -> {
+            if (controller.manualWarpCalculationRunning()) controller.cancelManualWarpCalculation();
+            else if (controller.boundaryWarpState().loading()) controller.stopBoundaryWarpCalculation();
+        });
+        calculationRow.add(cancelCalculation, BorderLayout.EAST);
+        calculationRow.setBorder(javax.swing.BorderFactory.createEmptyBorder(2, 6, 4, 6));
+        calculationRow.setVisible(false); canvasToolbar.add(calculationRow);
+        canvasToolbar.add(workflowNotice);
         orientationDirect.setToolTipText(
                 "Atlas left appears on image left (default)");
         orientationReflected.setToolTipText(
@@ -1931,24 +2808,61 @@ public final class SwingReviewPanel extends JPanel
         allSections.addActionListener(event -> {
             if (returnToSectionsAction != null) returnToSectionsAction.run();
         });
-        persistent.add(compactMeasured(allSections));
+        persistent.add(displayOnly(compactMeasured(allSections), "batchAllSections"));
         persistent.add(compactMeasured(toolbarBack));
-        persistent.add(compactMeasured(toolbarNext));
-        persistent.add(compactMeasured(toolbarSkip));
+        toolbarNext.setVisible(false);
+        persistent.add(toolbarNext);
+
+        stagePrimary.setName("persistentStagePrimary");
+        stagePrimary.addActionListener(event -> stagePrimaryAction());
+        persistent.add(compactMeasured(stagePrimary));
+
         persistent.add(compactMeasured(toolbarUndo));
         persistent.add(compactMeasured(toolbarRedo));
-        persistent.add(compactMeasured(toolbarReset));
-        persistent.add(compactMeasured(toolbarAccept));
-        persistent.add(compactMeasured(toolbarClearWarp));
-        canvasToolbar.add(persistent);
-        host.add(canvasToolbar, BorderLayout.NORTH);
+        final JButton advancedActions = new JButton("Advanced ▾");
+        advancedActions.setName("advancedAlignmentActions");
+        final javax.swing.JPopupMenu advancedMenu = new javax.swing.JPopupMenu();
+        final java.util.List<JButton> advancedButtons = java.util.List.of(toolbarReset, toolbarAccept, toolbarClearWarp, toolbarSkip);
+        for (final JButton action : advancedButtons) {
+            action.setVisible(false); persistent.add(action);
+            final javax.swing.JMenuItem item = new javax.swing.JMenuItem(action.getText());
+            item.addActionListener(event -> action.doClick()); advancedMenu.add(item);
+        }
+        advancedActions.setComponentPopupMenu(advancedMenu);
+        advancedActions.addActionListener(event -> {
+            for (int i = 0; i < advancedButtons.size(); i++) {
+                final var source = advancedButtons.get(i);
+                final var item = (javax.swing.JMenuItem) advancedMenu.getComponent(i);
+                item.setEnabled(source.isEnabled()); item.setText(source.getText()); item.setToolTipText(source.getToolTipText());
+            }
+            advancedMenu.show(advancedActions, 0, advancedActions.getHeight());
+        });
+        // Keep the existing controls as the single action endpoints; only their placement changes.
+        persistent.add(compactMeasured(advancedActions));
+        final JPanel states = compactToolbarRow();
+        reviewStates.setName("separateReviewStates"); states.add(reviewStates);
+        fixedFooter.add(states, BorderLayout.NORTH); fixedFooter.add(persistent, BorderLayout.CENTER);
+        add(fixedFooter, BorderLayout.SOUTH);
+        manualRegionToolbar.setName("manualRegionToolbar");
+        manualRegionToolbar.add(new JLabel("Manual region overlay"));
+        manualRegionToolbar.add(button("Zoom −", canvas::zoomTissueOut));
+        manualRegionToolbar.add(button("Fit image", canvas::fitTissueView));
+        manualRegionToolbar.add(button("Zoom +", canvas::zoomTissueIn));
+        manualRegionToolbar.setVisible(false);
+        final JPanel toolbars = new JPanel(new BorderLayout());
+        toolbars.add(manualRegionToolbar, BorderLayout.NORTH);
+        toolbars.add(canvasToolbar, BorderLayout.CENTER);
+        host.add(toolbars, BorderLayout.NORTH);
         host.add(canvas, BorderLayout.CENTER);
         compactStatus.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
         compactStatus.setPreferredSize(new Dimension(100, 24));
         final JPanel footer = new JPanel(new BorderLayout(6, 0));
         footer.add(compactStatus, BorderLayout.CENTER);
         footer.add(org.atlasalign.plugin.ui.PluginBranding.creditLabel(), BorderLayout.EAST);
-        host.add(footer, BorderLayout.SOUTH);
+        overlayLegend.setName("overlayLegend"); overlayLegend.setFont(overlayLegend.getFont().deriveFont(10f));
+        overlayLegend.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
+        canvasFooter.add(overlayLegend, BorderLayout.NORTH); canvasFooter.add(footer, BorderLayout.SOUTH);
+        host.add(canvasFooter, BorderLayout.SOUTH);
         return host;
     }
 
@@ -1960,6 +2874,45 @@ public final class SwingReviewPanel extends JPanel
         repaint();
     }
 
+    /** Section navigation never initializes or clears the review being left. */
+    public void setSectionNavigationContext(final int ordinal, final int total,
+            final Runnable previous, final Runnable next, final Runnable returnToSlide) {
+        if (ordinal < 1 || ordinal > total) throw new IllegalArgumentException("Invalid section position");
+        sectionNavigation.removeAll();
+        sectionNavigation.add(new JLabel("Section " + ordinal + " of " + total));
+        final JButton prior = new JButton("Previous section");
+        prior.setName("previousSection"); prior.setEnabled(previous != null);
+        prior.addActionListener(event -> { if (previous != null) previous.run(); });
+        final JButton following = new JButton("Next section");
+        following.setName("nextSection"); following.setEnabled(next != null);
+        following.addActionListener(event -> { if (next != null) next.run(); });
+        final JButton overview = new JButton("Return to slide");
+        overview.setName("returnToSlide");
+        overview.addActionListener(event -> returnToSlide.run());
+        sectionNavigation.add(prior); sectionNavigation.add(following); sectionNavigation.add(overview);
+        returnToSectionsAction = Objects.requireNonNull(returnToSlide);
+        allSections.setVisible(false); sectionNavigation.setVisible(true); revalidate(); repaint();
+    }
+
+    /** A batch preset suggests guides; it never copies another section's geometry. */
+    public void setBatchRegionTargets(final java.util.List<String> acronyms) {
+        final var verified = controller.atlasHierarchy().stream().map(region -> region.acronym())
+                .collect(java.util.stream.Collectors.toSet());
+        final var targets = acronyms.stream().filter(verified::contains).distinct().toList();
+        batchRegionTargets.removeAll(); batchRegionTargets.setVisible(!targets.isEmpty());
+        if (!targets.isEmpty()) {
+            final JComboBox<String> chooser = new JComboBox<>();
+            chooser.setName("batchPresetRegions"); chooser.addItem("Choose a preset region…");
+            targets.forEach(chooser::addItem);
+            chooser.addActionListener(event -> {
+                if (chooser.getSelectedIndex() > 0) selectTarget((String) chooser.getSelectedItem(), false);
+            });
+            batchRegionTargets.add(new JLabel("Preset regions"), BorderLayout.NORTH);
+            batchRegionTargets.add(chooser, BorderLayout.CENTER);
+        }
+        revalidate(); repaint();
+    }
+
     private void buildViewPopup() {
         viewPopup.setName("reviewViewPopup");
         viewOptions.setComponentPopupMenu(viewPopup);
@@ -1969,8 +2922,13 @@ public final class SwingReviewPanel extends JPanel
         viewPopup.add(showAfter);
         viewPopup.add(showCompare);
         viewPopup.addSeparator();
-        viewPopup.add(tissueClipping);
         viewPopup.add(editTissueCrop);
+        showAtlasBoundaries.setName("displayAtlasBoundaries");
+        showAtlasBoundaries.setToolTipText("Show or hide the grey atlas boundaries on the tissue image for this window. Guides, drawn ROIs and exports are unchanged.");
+        showAtlasBoundaries.addActionListener(event -> canvas.setAtlasBoundariesVisible(showAtlasBoundaries.isSelected()));
+        viewPopup.add(showAtlasBoundaries);
+        viewPopup.add(outerBoundaries);
+        outerBoundaries.addActionListener(event -> canvas.setOuterBoundariesOnly(outerBoundaries.isSelected()));
         viewPopup.add(showDeformationGrid);
         viewPopup.add(showPointLabels);
         viewPopup.add(showDisplacementLines);
@@ -2012,13 +2970,13 @@ public final class SwingReviewPanel extends JPanel
                 FAST REVIEW WORKFLOW
 
                 0. Setup & Plane
-                Choose Full, Half, or Disjoined; confirm orientation and side; then use the AP slider or Left/Right arrow keys to find the best atlas plane. Drag, resize, or rotate the atlas. Adjust the cyan tissue crop only when needed.
+                Choose Full, Half, or Disjoined; confirm orientation and side; then use the AP slider or Page Up/Page Down to find the best atlas plane. Auto-fit to section moves, rotates, stretches and skews the atlas to the cyan section outline while keeping AP, tilt and reflection fixed. If no outline exists, draw a section polygon. Plane and outline changes refit automatically until you move, rotate or scale the atlas manually. Press Auto-fit to enable automatic fitting again. Opening a saved project preserves its placement. After a warp is applied, Undo or clear it before global refitting. Canvas arrows nudge by 1 source pixel; Shift-arrows use 10.
 
                 1. Border (optional)
-                Prepare border points, move all required points, and Ignore or Delete unwanted draft points. Press Calculate border preview once after editing, inspect the cyan preview, then Apply border. Skip when Setup already aligns the outer edge.
+                Entering Border fits the whole section in view, distributes points along the complete exterior including the lower rim, places targets on cyan and calculates a preview for every supported side. Inspect the green result, then choose Apply warp. Edit border points prepares or resumes the editable dots. Drag targets to correct the fit: nearby drops snap to cyan and farther drops stay exact. Editing either side makes the combined preview outdated; Preview warp recalculates every supported side before Apply becomes available. No partial movement is installed. Full sections allow up to 2 preview pixels of curve tolerance between dots for a practical border fit; target dots in the proposed result and fold checks stay exact, and near-seam corrections appear in Preview. Automatic dots on a hand-edited half-section outline also allow 2 preview pixels between dots. Moving a half-section target by hand selects precise interpolation. Reset pending point moves returns targets to the current atlas without removing the applied warp. Snap & apply now places untouched included dots on cyan and applies a valid complete result as one Atlas Undo step. It usually keeps manually placed targets and exclusions fixed. If a tiny midline-crossing correction would move a target, Snap stages the proposal so you can inspect and Apply it instead of applying immediately. Excluded and removed points stay out of the fit. Cancel calculation stops a running calculation and keeps the points. Discard border draft removes pending points and the preview. Both keep the applied alignment. Exclude keeps a dot visible but releases it and the outline segments on either side; Include uses it again; Remove hides it and releases those segments. A segment is fitted only when both end dots are included. Skip changes & continue discards pending point edits and moves to Interior. Border calculations can take several minutes on detailed tissue outlines.
 
                 2. Interior (optional)
-                Add distributed interior points only when internal anatomy needs local adjustment. Each completed drag updates the warp. Apply & continue to ROIs keeps that result and hides the points; return to Interior to edit again. Atlas Undo reverses a drag. Skip when no adjustment is needed.
+                Add distributed interior points only when internal anatomy needs local adjustment. Drag either side's dots to adjust them; the complete exterior stays fixed. Each completed edit is checked asynchronously. The installed warp stays active while it calculates; Cancel calculation stops that request and keeps the previous installed geometry. To add one dot, click Add dot and click inside the atlas side where it belongs. The side is inferred from that location. A click on a seam, gap, border or unsupported area is rejected without adding a dot. Press Escape or click Cancel add before placement to disarm it. Each completed drag reaches the assigned position or stays unapplied with a yellow requested-position marker. Previously positioned points stay anchored; untouched grid points move with the deformation. Select a point and use Pin selected point to hold it, or Release selected point to let it move with later edits. Filled dots mean anchored; open rings mean free. The accepted Border remains fixed. Continue to ROIs keeps the current result and hides the points; return to Interior to edit again. Atlas Undo reverses a completed edit. Skip when no adjustment is needed.
 
                 3. Draw ROIs
                 Choose an Atlas guide from the dropdown, or type a name/acronym to filter the Allen hierarchy and select a result. Use Auto and Create from guide to begin. Drag cyan points to refine the ROI. Shift-click an edge adds a point; right-click a point removes it. Shift-click or Command-click rows to select several ROIs, then Delete selected. ROI Undo restores the deletion. More drawing tools includes freehand drawing, separate pieces and Exclude area inside ROI: draw around a tear or empty space to leave it out of the export without erasing source pixels.
@@ -2033,7 +2991,7 @@ public final class SwingReviewPanel extends JPanel
                 Open View ▾ → Advanced: numbered Match anchors only when Setup needs extra coarse-placement anchors. Normal Next navigation intentionally bypasses this stage.
 
                 IMPORTANT
-                Atlas lines are guides. Once copied, an editable polygon is the export mask and remains fixed when the plane or alignment changes. Atlas Accept/Undo/Redo apply to alignment only; ROI Undo/Redo apply to polygons. Export uses untouched original source pixels.
+                Keyboard shortcuts: Cmd/Ctrl+Z undoes and Cmd/Ctrl+Shift+Z redoes. In Draw ROIs they operate the independent ROI history; in every other review stage they operate atlas alignment history. Editable text fields keep their normal text undo/redo. Atlas lines are guides. Once copied, an editable polygon is the export mask and remains fixed when the plane or alignment changes. Atlas Accept/Undo/Redo apply to alignment only; ROI Undo/Redo apply to polygons. Export uses untouched original source pixels.
                 """;
     }
 
@@ -2088,10 +3046,87 @@ public final class SwingReviewPanel extends JPanel
                 ((Number) guideThickness.getValue()).doubleValue());
     }
 
+    private JPanel precisionPlacementControls() {
+        precisionControls.setName("precisionPlacementControls");
+        precisionControls.setLayout(new BoxLayout(precisionControls, BoxLayout.Y_AXIS));
+        precisionControls.setAlignmentX(Component.LEFT_ALIGNMENT);
+        final JPanel tools = compactRow();
+        for (final ReviewCanvas.PlacementTool tool : ReviewCanvas.PlacementTool.values()) {
+            if (tool == ReviewCanvas.PlacementTool.ALL) continue;
+            final String label = tool.name().substring(0, 1) + tool.name().substring(1).toLowerCase(java.util.Locale.ROOT);
+            final JButton choice = button(label, () -> {
+                canvas.setInteractionTool(ReviewCanvas.InteractionTool.TRANSFORM); canvas.setPlacementTool(tool); panTool.setSelected(false);
+                compactStatus.setText(label + " mode · arrow keys nudge 1 source pixel; Shift = 10");
+            });
+            choice.setName("placement" + label); tools.add(choice);
+        }
+        precisionControls.add(tools);
+        lockAspectRatio.setName("lockAtlasProportions"); lockAspectRatio.addActionListener(event -> canvas.setAspectRatioLocked(lockAspectRatio.isSelected()));
+        precisionControls.add(lockAspectRatio);
+        final JPanel numbers = new JPanel(new java.awt.GridLayout(0, 1, 0, 4)) {
+            @Override public Dimension getMinimumSize() { return new Dimension(0, getPreferredSize().height); }
+        };
+        numbers.setName("numericPlacementFields"); numbers.setAlignmentX(Component.LEFT_ALIGNMENT);
+        numbers.setVisible(false);
+        final JToggleButton numeric = new JToggleButton("Numeric adjustments…");
+        numeric.setName("showNumericAdjustments");
+        numeric.addActionListener(event -> {
+            numbers.setVisible(numeric.isSelected());
+            for (java.awt.Container parent = numbers; parent != null; parent = parent.getParent()) parent.invalidate();
+            revalidate();
+            repaint();
+        });
+        precisionControls.add(numeric);
+        final JSpinner dx = precisionNumber(0, -1000000, 1000000, 1, "moveSourceX");
+        final JSpinner dy = precisionNumber(0, -1000000, 1000000, 1, "moveSourceY");
+        numbers.add(precisionRow("Δ X/Y px", dx, dy, button("Move", () -> numericEdit(() -> {
+            dx.commitEdit(); dy.commitEdit(); canvas.translateSourcePixels(number(dx), number(dy));
+            dx.setValue(0.0); dy.setValue(0.0);
+        }))));
+        final JSpinner degrees = precisionNumber(0, -360, 360, .1, "rotateDegrees");
+        numbers.add(precisionRow("Δ angle °", degrees, null, button("Rotate", () -> numericEdit(() -> {
+            degrees.commitEdit(); canvas.rotateDegrees(number(degrees)); degrees.setValue(0.0);
+        }))));
+        final JSpinner sx = precisionNumber(100, 1, 1000, 1, "scaleWidthPercent");
+        final JSpinner sy = precisionNumber(100, 1, 1000, 1, "scaleHeightPercent");
+        numbers.add(precisionRow("Scale %", sx, sy, button("Scale", () -> numericEdit(() -> {
+            sx.commitEdit(); sy.commitEdit(); canvas.scalePercent(number(sx), number(sy)); sx.setValue(100.0); sy.setValue(100.0);
+        }))));
+        sy.setToolTipText("Height percentage is used only when Lock proportions is off");
+        precisionControls.add(numbers);
+        for (final Component control : precisionControls.getComponents()) {
+            if (control instanceof JComponent child) child.setAlignmentX(Component.LEFT_ALIGNMENT);
+        }
+        return precisionControls;
+    }
+
+    private static JPanel precisionRow(final String label, final JSpinner first,
+            final JSpinner second, final JButton apply) {
+        final JPanel row = new JPanel(new GridBagLayout());
+        final GridBagConstraints c = new GridBagConstraints();
+        c.gridy = 0; c.insets = new Insets(0, 2, 0, 2); c.fill = GridBagConstraints.HORIZONTAL;
+        c.gridx = 0; row.add(new JLabel(label), c);
+        c.weightx = 1; c.gridx = 1; row.add(first, c);
+        c.gridx = 2; row.add(second == null ? new JPanel() : second, c);
+        c.weightx = 0; c.gridx = 3; apply.setMargin(new Insets(3, 6, 3, 6)); row.add(apply, c);
+        return row;
+    }
+
+    private static JSpinner precisionNumber(final double value, final double minimum, final double maximum,
+            final double step, final String name) {
+        final JSpinner spinner = new JSpinner(new SpinnerNumberModel(value, minimum, maximum, step));
+        spinner.setName(name); spinner.setPreferredSize(new Dimension(68, 26)); return spinner;
+    }
+    private static double number(final JSpinner spinner) { return ((Number) spinner.getValue()).doubleValue(); }
+    @FunctionalInterface private interface NumericEdit { void run() throws java.text.ParseException; }
+    private void numericEdit(final NumericEdit edit) {
+        try { edit.run(); } catch (java.text.ParseException | IllegalArgumentException error) { showError("Check adjustment", error.getMessage()); }
+    }
+
     private JPanel landmarkForm() {
         final JPanel panel = verticalPanel();
         panel.add(wrappedLabel(
-                "In Points mode, click Atlas first, then the matching Tissue point. "
+                "In Landmarks mode, click Atlas first, then the matching Tissue point. "
                 + "Fits use every active pair on this exact atlas plane."));
         panel.add(wrappedLabel(
                 "Similarity uses two or more pairs for rotation and uniform scale. "
@@ -2209,9 +3244,15 @@ public final class SwingReviewPanel extends JPanel
         undo.addActionListener(event -> controller.undo());
         redo.addActionListener(event -> controller.redo());
         reset.addActionListener(event -> controller.reset());
-        toolbarUndo.addActionListener(event -> controller.undo());
-        toolbarRedo.addActionListener(event -> controller.redo());
+        toolbarUndo.addActionListener(event -> undoForShortcut(null));
+        toolbarRedo.addActionListener(event -> redoForShortcut(null));
         toolbarReset.addActionListener(event -> controller.reset());
+        autoFitSection.addActionListener(event -> runCanvasEdit("Auto-fit not started", () -> {
+            controller.autoFitToSection();
+            if (latestModel != null && latestModel.reviewState().content().reviewedTissueSupport().isEmpty())
+                startTissueCropDrawing();
+        }));
+        cancelSetupFit.addActionListener(event -> controller.cancelSetupAutoFit());
         makeAtlasUpright.addActionListener(event -> {
             try {
                 controller.makeAtlasUpright();
@@ -2233,8 +3274,9 @@ public final class SwingReviewPanel extends JPanel
         toolbarSkip.addActionListener(event -> skipCurrentWorkflowStage());
         for (int index = 0; index < workflowStepButtons.length; index++) {
             final ReviewWorkflowStage stage = ReviewWorkflowStage.at(index);
-            workflowStepButtons[index].addActionListener(event ->
-                    setWorkflowStage(stage));
+            workflowStepButtons[index].addActionListener(event -> {
+                if (workflowStage != stage) setWorkflowStage(stage);
+            });
         }
         toolbarAccept.addActionListener(event -> acceptAndOpenExport());
         workflowGuide.addActionListener(event -> showWorkflowGuide());
@@ -2289,7 +3331,12 @@ public final class SwingReviewPanel extends JPanel
             }
         });
         resuggestBoundaryWarpPairs.addActionListener(event ->
-                startBoundaryWarpDraft());
+                runCanvasEdit("Automatic border warp not started", () -> controller.snapAndWarpToTissueBorder(
+                        activeWarpSide(), selectedBoundaryDensity(),
+                        includeOppositeHalfRemnant.isSelected())));
+        resetBoundaryWarpRequestedMoves.addActionListener(event ->
+                runCanvasEdit("Point edits not reset",
+                        controller::resetBoundaryWarpRequestedMoves));
         skipBoundaryWarpStage.addActionListener(event ->
                 skipBoundaryWarpStage());
         applyInteriorStage.setName("applyInteriorStage");
@@ -2314,8 +3361,8 @@ public final class SwingReviewPanel extends JPanel
                                         : HalfAtlasCoverage
                                                 .VISIBLE_SIDE_ONLY);
                     if (restartDraft) {
-                        controller.startBoundaryWarp(activeWarpSide(),
-                                selectedBoundaryDensity());
+                        controller.previewBoundaryWarpOnEntry(activeWarpSide(),
+                                selectedBoundaryDensity(), includeOppositeHalfRemnant.isSelected());
                     }
                 });
             }
@@ -2326,23 +3373,27 @@ public final class SwingReviewPanel extends JPanel
         applyBoundaryWarp.addActionListener(event ->
                 runCanvasEdit("Border warp not applied",
                         controller::applyBoundaryWarp));
-        cancelBoundaryWarp.addActionListener(event ->
-                controller.cancelBoundaryWarp());
-        includeBoundaryWarpMatch.addActionListener(event -> {
-            final BoundaryFitMatch match = selectedBoundaryWarpMatch();
-            if (match != null) {
-                runCanvasEdit("Border pair not changed", () ->
-                        controller.setBoundaryWarpMatchIncluded(
-                                match.id(), !match.included()));
-            }
+        stopBoundaryWarp.addActionListener(event -> controller.stopBoundaryWarpCalculation());
+        cancelBoundaryWarp.addActionListener(event -> {
+            if (!controller.boundaryWarpState().loading()) controller.discardBoundaryWarpDraft();
         });
-        removeBoundaryWarpMatch.addActionListener(event -> {
-            final BoundaryFitMatch match = selectedBoundaryWarpMatch();
-            if (match != null) {
-                runCanvasEdit("Border pair not removed", () ->
-                        controller.removeBoundaryWarpMatch(match.id()));
+        previousBorderDraft.addActionListener(event -> {
+            final StringBuilder text = new StringBuilder("Previous draft retained for reference; it cannot be applied to changed geometry.\n");
+            for (final var request : controller.archivedBoundaryWarpDraft().drafts()) {
+                text.append("\nRevision ").append(request.contentRevision()).append(" • ").append(request.targetSide()).append("\n");
+                for (final var match : request.matches()) text.append(match.id()).append(match.included() ? " included " : " ignored ")
+                        .append("atlas ").append(match.atlasPreviewPoint()).append(" → tissue ").append(match.tissuePreviewPoint()).append("\n");
             }
+            final javax.swing.JTextArea area = new javax.swing.JTextArea(text.toString(), 16, 60);
+            area.setEditable(false);
+            javax.swing.JOptionPane.showMessageDialog(this, new javax.swing.JScrollPane(area), "Previous border draft", javax.swing.JOptionPane.INFORMATION_MESSAGE);
         });
+        includeBoundaryWarpMatch.addActionListener(event -> runCanvasEdit("Border points not changed",
+                () -> controller.setBoundaryWarpMatchesIncluded(selectedBoundaryWarpMatchIds, false)));
+        restoreBoundaryWarpMatches.addActionListener(event -> runCanvasEdit("Border points not changed",
+                () -> controller.setBoundaryWarpMatchesIncluded(selectedBoundaryWarpMatchIds, true)));
+        removeBoundaryWarpMatch.addActionListener(event -> runCanvasEdit("Border points not removed",
+                () -> controller.removeBoundaryWarpMatches(selectedBoundaryWarpMatchIds)));
         showPointLabels.addActionListener(event -> canvas
                 .setLandmarkLabelsVisible(showPointLabels.isSelected()));
         showDeformationGrid.addActionListener(event -> canvas
@@ -2407,7 +3458,7 @@ public final class SwingReviewPanel extends JPanel
                 updateStructureSliders();
             }
         });
-        gridControlDensity.addActionListener(event ->
+        interiorDotDensity.addActionListener(event ->
                 updateHandleButtonLabels());
         boundaryControlDensity.addActionListener(event ->
                 updateBoundaryWarpButtonLabel());
@@ -2499,7 +3550,7 @@ public final class SwingReviewPanel extends JPanel
                 event -> fitActiveLandmarksLocalWarp());
         fitLocalWarpToolbar.addActionListener(
                 event -> fitActiveLandmarksLocalWarp());
-        clearLocalWarp.addActionListener(event -> clearLocalWarp());
+        clearLocalWarp.addActionListener(event -> clearInteriorInternalWarp());
         activeAtlasLeft.addActionListener(event -> {
             if (!updating && activeAtlasLeft.isSelected()) {
                 activateAtlasSide(
@@ -2535,18 +3586,64 @@ public final class SwingReviewPanel extends JPanel
         previewExportedRoi.addActionListener(event -> canvas
                 .setExportedRoiPreviewVisible(
                         previewExportedRoi.isSelected()));
-        seedAtlasRightHandles.addActionListener(event ->
+        updateInteriorDots.addActionListener(event ->
                 replaceInteriorGridControls());
         resuggestBoundary.addActionListener(event ->
                 resuggestBoundaryControls());
-        drawTissueCrop.addActionListener(event ->
-                startTissueCropDrawing());
+        drawTissueCrop.addActionListener(event -> startTissueCropDrawing());
+        undoSectionOutline.setName("undoSectionOutline");
+        undoSectionOutline.addActionListener(event -> canvas.undoSectionOutlineStroke());
+        editSectionOutline.setName("editSectionOutline");
+        editSectionOutline.addActionListener(event -> {
+            if (canvas.tissueSupportTracing()) {
+                compactStatus.setText("Finish or Cancel the outline draft before editing the applied outline.");
+                return;
+            }
+            final boolean editing = !canvas.tissueSupportEditing();
+            editTissueCrop.setSelected(editing);
+            canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
+            canvas.setTissueSupportEditing(editing);
+            editSectionOutline.setText(editing ? "Done editing outline" : "Edit outline");
+            compactStatus.setText(editing
+                    ? "Drag cyan points. Shift-click an edge to add a point; Alt-click to remove."
+                    : "Section outline kept. Continue to border fitting when ready.");
+        });
         finishTissueCrop.addActionListener(event ->
                 finishTissueCropDrawing());
         cancelTissueCropDraw.addActionListener(event ->
                 cancelTissueCropDrawing());
-        addInteriorPoint.addActionListener(event -> armInteriorPoint());
-        resetWarpSide.addActionListener(event -> resetManualWarpSide());
+        addInteriorPoint.addActionListener(event ->
+                toggleInteriorPointPlacement());
+        cancelInteriorCalculation.addActionListener(event -> {
+            if (controller.cancelManualWarpCalculation()) {
+                setInteriorActionStatus(
+                        "Calculation cancelled. Your previous alignment and dots are kept.");
+            }
+        });
+        pinInteriorPoint.addActionListener(
+                event -> {
+                    if (controller.manualWarpCalculationRunning()) {
+                        return;
+                    }
+                    runCanvasEdit(
+                            "Point not pinned",
+                            () ->
+                                    controller.setManualWarpControlPinned(
+                                            canvas.selectedManualWarpControlId().orElseThrow(),
+                                            true));
+                });
+        releaseInteriorPoint.addActionListener(
+                event -> {
+                    if (controller.manualWarpCalculationRunning()) {
+                        return;
+                    }
+                    runCanvasEdit(
+                            "Point not released",
+                            () ->
+                                    controller.setManualWarpControlPinned(
+                                            canvas.selectedManualWarpControlId().orElseThrow(),
+                                            false));
+                });
         targetNone.addItemListener(event -> {
             if (!updating && event.getStateChange() == ItemEvent.SELECTED) {
                 controller.clearSelectedAtlasRegion();
@@ -2629,7 +3726,7 @@ public final class SwingReviewPanel extends JPanel
             if (latestModel != null
                     && !latestModel.boundaryWarp().active()) {
                 runCanvasEdit("Border tool not started", () ->
-                        controller.startBoundaryWarp(activeWarpSide(),
+                        controller.previewBoundaryWarpOnEntry(activeWarpSide(),
                                 selectedBoundaryDensity(),
                                 includeOppositeHalfRemnant.isSelected()));
             }
@@ -2639,15 +3736,6 @@ public final class SwingReviewPanel extends JPanel
             cancelBoundaryFitIfActive();
             canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
             updateBoundaryFitPanelVisibility();
-            try {
-                if (controller.startLocalWarpWithDefaultGridIfNeeded(
-                        includeOppositeHalfRemnant.isSelected())) {
-                    compactStatus.setText(
-                            "Preparing 24 points per supported side…");
-                }
-            } catch (final RuntimeException error) {
-                showError("Local warp not started", messageOf(error));
-            }
         });
         panTool.addActionListener(event -> {
             if (panTool.isSelected()) {
@@ -2701,6 +3789,8 @@ public final class SwingReviewPanel extends JPanel
                 updating = false;
             }
             controller.setReviewSectionMode(mode);
+            newSectionNeedsShapeReview = false;
+            refreshWorkflowNotice();
             lastRenderedSectionMode = mode;
             retainedSectionModePopupSelection = null;
             transformTool.setSelected(true);
@@ -2799,7 +3889,8 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private void acceptAndOpenExport() {
-        if (discardUnfinishedCropTrace()) {
+        if (canvas.tissueSupportTracing()) {
+            compactStatus.setText("Finish or Cancel the section outline before accepting alignment. Your draft is kept.");
             return;
         }
         if (commitVisuallyRetainedSectionModeSelection()) {
@@ -2833,7 +3924,7 @@ public final class SwingReviewPanel extends JPanel
 
     private void showAlignmentInspector() {
         exportInspectorVisible = false;
-        inspectorCards.show(inspectorSurface, "alignment");
+        inspectorCards.show(inspectorSurface, manualRegionMode ? "manualRegion" : "alignment");
         inspectorSurface.revalidate();
         inspectorSurface.repaint();
     }
@@ -2851,6 +3942,17 @@ public final class SwingReviewPanel extends JPanel
                 + "score or automatic confidence was created."));
     }
 
+    /** Navigation only: retain every authored draft, and return to the previous step after the check. */
+    public void openCuttingPlaneReview(final Runnable onReturn) {
+        if (cuttingPlaneReturn == null) beforePlaneCheck = workflowStage;
+        cuttingPlaneReturn = java.util.Objects.requireNonNull(onReturn);
+        setWorkflowStage(ReviewWorkflowStage.SETUP_AND_PLANE, false);
+        cuttingPlaneHelp.setSelected(true); cuttingPlaneGuide.setVisible(true); returnToCci.setVisible(true); analysisReturnRail.setVisible(true);
+        revalidate();
+        javax.swing.SwingUtilities.invokeLater(() -> cuttingPlaneGuide.scrollRectToVisible(
+                new java.awt.Rectangle(0, 0, cuttingPlaneGuide.getWidth(), cuttingPlaneGuide.getHeight())));
+    }
+
     private void planeSliderChanged(final JSlider slider) {
         if (updating) return;
         if (!slider.getValueIsAdjusting()) {
@@ -2865,8 +3967,8 @@ public final class SwingReviewPanel extends JPanel
     private void flushPlaneSliders() {
         // Snapshot every thumb before a controller publication updates the panel.
         final int level = levelSlider.getValue();
-        final int sagittal = sagittalTiltSlider.getValue();
-        final int horizontal = horizontalTiltSlider.getValue();
+        final double sagittal = ((Number) leftRightTiltValue.getValue()).doubleValue();
+        final double horizontal = ((Number) topBottomTiltValue.getValue()).doubleValue();
         controller.setCoronalLevel(level);
         controller.setSagittalTiltDegrees(sagittal);
         controller.setHorizontalTiltDegrees(horizontal);
@@ -2879,6 +3981,12 @@ public final class SwingReviewPanel extends JPanel
 
     /** Package-visible target for the active-window Left/Right dispatcher. */
     void nudgeCoronalLevel(final int delta) {
+        if (displayGeometryBlocked) return;
+        if (manualRegionMode) {
+            if (latestModel != null) controller.setCoronalLevel(Math.max(0,
+                    Math.min(AllenCoronalLevel.PLANE_COUNT - 1, latestModel.coronalLevel() + delta)));
+            return;
+        }
         if (delta == 0 || !levelSlider.isEnabled()) {
             return;
         }
@@ -2888,10 +3996,12 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private void sagittalTiltChanged(final ChangeEvent ignored) {
+        if (!updating) { updating = true; try { leftRightTiltValue.setValue((double) sagittalTiltSlider.getValue()); } finally { updating = false; } }
         planeSliderChanged(sagittalTiltSlider);
     }
 
     private void horizontalTiltChanged(final ChangeEvent ignored) {
+        if (!updating) { updating = true; try { topBottomTiltValue.setValue((double) horizontalTiltSlider.getValue()); } finally { updating = false; } }
         planeSliderChanged(horizontalTiltSlider);
     }
 
@@ -2899,14 +4009,14 @@ public final class SwingReviewPanel extends JPanel
         controller.setSagittalTiltDegrees(Math.max(
                 sagittalTiltSlider.getMinimum(), Math.min(
                         sagittalTiltSlider.getMaximum(),
-                        sagittalTiltSlider.getValue() + delta)));
+                        ((Number) leftRightTiltValue.getValue()).doubleValue() + delta)));
     }
 
     private void adjustHorizontalTilt(final int delta) {
         controller.setHorizontalTiltDegrees(Math.max(
                 horizontalTiltSlider.getMinimum(), Math.min(
                         horizontalTiltSlider.getMaximum(),
-                        horizontalTiltSlider.getValue() + delta)));
+                        ((Number) topBottomTiltValue.getValue()).doubleValue() + delta)));
     }
 
     private void addLandmark() {
@@ -3034,6 +4144,16 @@ public final class SwingReviewPanel extends JPanel
                     + "global alignment retained."));
         } catch (final RuntimeException error) {
             showError("Local warp not cleared", messageOf(error));
+        }
+    }
+
+    private void clearInteriorInternalWarp() {
+        try {
+            controller.clearInternalLandmarkWarp();
+            setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(
+                    "Internal landmark warp cleared; the outer-border alignment stays locked."));
+        } catch (final RuntimeException error) {
+            showError("Internal warp not cleared", messageOf(error));
         }
     }
 
@@ -3300,10 +4420,7 @@ public final class SwingReviewPanel extends JPanel
             final boolean previousUpdating = updating;
             updating = true;
             try {
-                activeAtlasLeft.setSelected(structureDraft.atlasSide()
-                        == ManualHemisphereWarp2D.AtlasSide.LEFT);
-                activeAtlasRight.setSelected(structureDraft.atlasSide()
-                        == ManualHemisphereWarp2D.AtlasSide.RIGHT);
+                setActiveAtlasSideSelection(structureDraft.atlasSide());
                 canvas.setActiveHemisphereSide(structureDraft.atlasSide());
             } finally {
                 updating = previousUpdating;
@@ -3315,6 +4432,7 @@ public final class SwingReviewPanel extends JPanel
             return;
         }
 
+        setActiveAtlasSideSelection(requestedSide);
         canvas.setActiveHemisphereSide(requestedSide);
         if (workflowStage == ReviewWorkflowStage.BORDER
                 && latestModel != null
@@ -3333,6 +4451,14 @@ public final class SwingReviewPanel extends JPanel
         return activeAtlasRight.isSelected()
                 ? ManualHemisphereWarp2D.AtlasSide.RIGHT
                 : ManualHemisphereWarp2D.AtlasSide.LEFT;
+    }
+
+    private void setActiveAtlasSideSelection(
+            final ManualHemisphereWarp2D.AtlasSide side) {
+        final boolean left = side
+                == ManualHemisphereWarp2D.AtlasSide.LEFT;
+        activeAtlasLeft.setSelected(left);
+        activeAtlasRight.setSelected(!left);
     }
 
     private void replaceSelectedStructureControls() {
@@ -3376,22 +4502,20 @@ public final class SwingReviewPanel extends JPanel
     private void replaceInteriorGridControls() {
         try {
             final int count = selectedGridControlDensity();
-            final var identifiers = controller.replaceInteriorGridControls(
-                    count, activeWarpSide());
-            activatePointsTool();
-            setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(
-                    "Set " + identifiers.size()
-                    + " regular interior controls on the active side. "
-                    + "The previous regular-interior group was replaced."));
+            controller.replaceInteriorGridControlsForSupportedSides(count);
+            activateLocalPointsMode();
+            if (latestModel != null) {
+                updateInteriorDotStatus(latestModel);
+            }
         } catch (final RuntimeException error) {
             final String message = messageOf(error);
             if (message.contains("too narrow")
                     || message.contains("safely interior")) {
-                final String friendly = "Atlas "
-                        + activeWarpSide().name().toLowerCase(Locale.ROOT)
-                        + " does not overlap enough reviewed tissue. Choose the other atlas side, reposition the atlas, or edit the tissue crop.";
-                compactStatus.setText(ellipsize(friendly, 92));
-                compactStatus.setToolTipText(friendly);
+                final String friendly = "One supported atlas side does not "
+                        + "overlap enough reviewed tissue. Reposition the "
+                        + "atlas or edit the tissue crop.";
+                interiorDotStatus.setText(ellipsize(friendly, 92));
+                interiorDotStatus.setToolTipText(friendly);
                 errorStatus.setText(friendly);
             } else {
                 showError("Interior controls not replaced", message);
@@ -3399,14 +4523,26 @@ public final class SwingReviewPanel extends JPanel
         }
     }
 
+    private void toggleInteriorPointPlacement() {
+        if (canvas.manualWarpPointPlacementArmed()) {
+            canvas.cancelCurrentInteraction();
+            return;
+        }
+        armInteriorPoint();
+    }
+
     private void armInteriorPoint() {
         try {
-            activatePointsTool();
+            activateLocalPointsMode();
             canvas.armManualWarpPointPlacement();
+            addInteriorPoint.setText("Cancel add");
+            setInteriorActionStatus(
+                    "Add one Interior dot: click inside a supported atlas side. Escape cancels.");
             setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(
-                    "Add-one armed. Click a tissue interior point on the "
-                    + "active side; Escape cancels without creating a revision."));
+                    "Add-one armed. Click inside a supported atlas side; "
+                    + "Escape cancels without creating a revision."));
         } catch (final RuntimeException error) {
+            addInteriorPoint.setText("Add dot");
             showError("Interior point not armed", messageOf(error));
         }
     }
@@ -3432,35 +4568,34 @@ public final class SwingReviewPanel extends JPanel
 
     private void addManualWarpPoint(final Point2D point) {
         try {
+            final ManualHemisphereWarp2D.AtlasSide side =
+                    controller.interiorSideAt(point);
+            activateAtlasSide(side);
             final String identifier = controller.addManualWarpControl(
-                    activeWarpSide(), point);
+                    side, point);
+            setInteriorActionStatus("Adding " + side.name().toLowerCase(
+                    Locale.ROOT) + " Interior dot " + identifier
+                    + "; checking the full warp. The installed geometry stays active until the check finishes.");
             setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(
-                    "Added " + identifier + " as a user-placed interior "
-                    + "control on the active side; the validated local warp installs "
-                    + "atomically when the solve completes."));
+                    "Adding " + side.name().toLowerCase(Locale.ROOT)
+                    + " Interior dot " + identifier
+                    + "; checking the full warp."));
         } catch (final RuntimeException error) {
-            showError("Interior point not added", messageOf(error));
-        }
-    }
-
-    private void resetManualWarpSide() {
-        try {
-            controller.resetManualWarpSide(activeWarpSide());
-            setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(
-                    "Reset the active side's controls and local warp; the "
-                    + "opposite side remains unchanged."));
-        } catch (final RuntimeException error) {
-            showError("Manual warp side not reset", messageOf(error));
+            final String notice = "No dot added. " + messageOf(error)
+                    + " Click inside one supported side, away from the seam or outer edge, then try again.";
+            setInteriorActionStatus(notice);
+            setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(notice));
         }
     }
 
     private void updateHandleButtonLabels() {
         final int structureCount = selectedStructureControlDensity();
-        final int gridCount = selectedGridControlDensity();
         seedAtlasLeftHandles.setText(
                 "Create " + structureCount + "-point ROI outline");
-        seedAtlasRightHandles.setText(
-                "Set " + gridCount + " across side");
+        updateInteriorDots.setToolTipText(
+                "Replace the regular interior grid with "
+                        + selectedGridControlDensity()
+                        + " dots on each supported side");
     }
 
     private int selectedStructureControlDensity() {
@@ -3470,7 +4605,7 @@ public final class SwingReviewPanel extends JPanel
 
     private int selectedGridControlDensity() {
         return Objects.requireNonNull(
-                (Integer) gridControlDensity.getSelectedItem());
+                (Integer) interiorDotDensity.getSelectedItem());
     }
 
     private int selectedBoundaryDensity() {
@@ -3480,28 +4615,124 @@ public final class SwingReviewPanel extends JPanel
 
     private void updateBoundaryWarpButtonLabel() {
         resuggestBoundaryWarpPairs.setText(
-                "Re-suggest " + selectedBoundaryDensity()
-                        + " border points");
+                "Snap & apply now");
         compactMeasured(resuggestBoundaryWarpPairs);
     }
 
+    /** Start the chosen slide crop once its atlas plane is available. Explicit navigation takes precedence. */
+    public void previewBorderForNewSection() {
+        newSectionBorderPending = true;
+        startNewSectionBorderIfReady();
+    }
+
+    private void startNewSectionBorderIfReady() {
+        if (!newSectionBorderPending || controller.isClosed() || latestModel == null || controller.setupFitRunning()
+                || latestModel.atlasPlaneLoading() || latestModel.atlasPlane().isEmpty()) return;
+        newSectionBorderPending = false;
+        if (latestModel.atlasPlaneError().isPresent() || latestModel.reviewState().content().reviewedTissueSupport().isEmpty()) return;
+        if (manualRegionMode || !latestModel.orientation().confirmed() || latestModel.accepted()) return;
+        // Full is also the initial selector value when intake cannot infer the shape.
+        if (latestModel.needsSectionShapeChoice()) {
+            newSectionNeedsShapeReview = true;
+            setWorkflowStage(ReviewWorkflowStage.SETUP_AND_PLANE, false);
+            SwingUtilities.invokeLater(() -> sectionMode.scrollRectToVisible(
+                    new Rectangle(0, 0, sectionMode.getWidth(), sectionMode.getHeight())));
+            return;
+        }
+        if (latestModel.reviewState().content().reviewSectionMode() == ReviewSectionMode.HALF
+                && suggestedHalfFitSide(latestModel).isEmpty()) return;
+        if (latestModel.reviewState().content().workflowMode() == ReviewWorkflowMode.AUTOMATIC_REVIEW) {
+            controller.enterManualRefinement();
+        }
+        setWorkflowStage(ReviewWorkflowStage.BORDER);
+    }
+
     private void setWorkflowStage(final ReviewWorkflowStage requestedStage) {
-        // Wizard navigation is display-only. Interior controls are installed
-        // only after an explicit Set/Add action.
+        newSectionBorderPending = false;
+        if (requestedStage != ReviewWorkflowStage.SETUP_AND_PLANE) newSectionNeedsShapeReview = false;
+        setWorkflowStage(requestedStage, true);
+    }
+
+    private void updateWorkflowStepButtons(final boolean manual,
+            final boolean calculationRunning) {
+        final ReviewWorkflowStage displayedStage = manual
+                ? workflowStage : ReviewWorkflowStage.ACCEPT_EXPORT;
+        final boolean matchingBlocked = latestModel != null
+                && (latestModel.reviewState().content().hemisphereWarp().isPresent()
+                        || latestModel.reviewState().content().localWarp().isPresent());
+        final boolean aligning = displayedStage.index() <= ReviewWorkflowStage.INTERIOR.index();
+        alignWorkflowButton.setText(aligning ? "Align (current)" : "Align");
+        alignWorkflowButton.setEnabled(manual);
+        alignStepRail.setVisible(aligning);
+        for (int index = 0; index < workflowStepButtons.length; index++) {
+            final ReviewWorkflowStage stage = ReviewWorkflowStage.at(index);
+            final JButton step = workflowStepButtons[index];
+            final boolean current = stage == displayedStage;
+            step.setText(stage.label() + (current ? " (current)" : ""));
+            step.setSelected(current);
+            step.setToolTipText(current ? "Current workflow step"
+                    : "Open " + stage.label());
+            step.getAccessibleContext().setAccessibleDescription(
+                    current ? "Current workflow step" : "Open this workflow step");
+            compactMeasured(step);
+            step.setEnabled(manual
+                    && !(stage == ReviewWorkflowStage.MATCH && matchingBlocked));
+        }
+    }
+
+    private void setWorkflowStage(final ReviewWorkflowStage requestedStage,
+            final boolean activateStage) {
+        // Navigation never installs alignment geometry. Border may prepare a
+        // preview; only explicit Interior entry seeds missing dots.
         final ReviewWorkflowStage checked = Objects.requireNonNull(
                 requestedStage, "requestedStage");
-        if (workflowStage == ReviewWorkflowStage.SETUP_AND_PLANE
-                && checked != ReviewWorkflowStage.SETUP_AND_PLANE) {
-            discardUnfinishedCropTrace();
-        }
+        final boolean enteringInterior = activateStage
+                && workflowStage != checked
+                && checked == ReviewWorkflowStage.INTERIOR;
+        final boolean enteringBorder = activateStage
+                && workflowStage != checked
+                && checked == ReviewWorkflowStage.BORDER;
         // A visible combo selection must become review content before any
         // mode-dependent matching, placement, or warp stage is activated.
-        commitVisuallyRetainedSectionModeSelection();
+        if (activateStage) commitVisuallyRetainedSectionModeSelection();
         if (exportInspectorVisible
                 && checked != ReviewWorkflowStage.ACCEPT_EXPORT) {
             showAlignmentInspector();
         }
+        if (workflowStage == ReviewWorkflowStage.INTERIOR
+                && checked != workflowStage
+                && controller.manualWarpCalculationRunning()) {
+            controller.cancelManualWarpCalculation();
+        }
+        if (activateStage && workflowStage != checked) {
+            canvas.cancelTransientGesture();
+            if (workflowStage == ReviewWorkflowStage.BORDER) controller.pauseBoundaryWarpCalculation();
+        }
+        if (workflowStage != checked) {
+            stageDotSelections.put(workflowStage, canvas.selectedDotIds());
+            stageSelectionModes.put(workflowStage, selectDotsTool.isSelected());
+            selectDotsTool.setSelected(false); inspectRegionsTool.setSelected(false);
+            canvas.setBoxSelectionEnabled(false); canvas.setRegionInspectionEnabled(false);
+        }
         workflowStage = checked;
+        refreshWorkflowNotice();
+        updateContextUndo();
+        canvas.setSectionOutlineDraftVisible(checked == ReviewWorkflowStage.SETUP_AND_PLANE);
+        if (checked != ReviewWorkflowStage.SETUP_AND_PLANE) {
+            canvas.setTissueSupportEditing(false);
+            editTissueCrop.setSelected(false);
+            editSectionOutline.setText("Edit outline");
+        }
+        selectDotsTool.setEnabled(!controller.manualWarpCalculationRunning()
+                && !controller.boundaryWarpState().loading()
+                && (checked == ReviewWorkflowStage.BORDER || checked == ReviewWorkflowStage.INTERIOR
+                || checked == ReviewWorkflowStage.STRUCTURE));
+        final boolean interiorStage =
+                workflowStage == ReviewWorkflowStage.INTERIOR;
+        // Setup, Interior and Draw ROIs already have a dedicated forward action.
+        toolbarNext.setVisible(false);
+        toolbarSkip.setVisible(false);
+        applyInteriorStage.setVisible(false);
         if (workflowStage != ReviewWorkflowStage.STRUCTURE) {
             previewExportedRoi.setSelected(false);
             previewExportedRoi.setEnabled(false);
@@ -3510,10 +4741,9 @@ public final class SwingReviewPanel extends JPanel
         panTool.setSelected(false);
         stageInspectorCards.show(stageInspector,
                 workflowStage.cardKey());
-        for (int index = 0; index < workflowStepButtons.length; index++) {
-            workflowStepButtons[index].setEnabled(
-                    index != workflowStage.index());
-        }
+        updateWorkflowStepButtons(latestModel == null
+                        || latestModel.reviewState().content().workflowMode().permitsManualEdits(),
+                controller.manualWarpCalculationRunning() || controller.setupFitRunning());
         toolbarBack.setEnabled(workflowStage.index() > 0
                 || exportInspectorVisible);
         toolbarNext.setEnabled(
@@ -3527,23 +4757,29 @@ public final class SwingReviewPanel extends JPanel
         updateStageSkipLabel();
         canvas.setSingleTissuePane(
                 workflowStage != ReviewWorkflowStage.MATCH);
+        if (enteringBorder) canvas.fitTissueView();
         canvas.setBoundaryFitEditingEnabled(
                 workflowStage == ReviewWorkflowStage.MATCH);
         canvas.setBoundaryWarpPreviewVisible(
                 workflowStage == ReviewWorkflowStage.BORDER);
         canvas.setStructureEditingEnabled(false);
         canvas.setManualWarpEditingEnabled(
-                workflowStage != ReviewWorkflowStage.STRUCTURE
-                        && workflowStage != ReviewWorkflowStage.ACCEPT_EXPORT);
+                workflowStage == ReviewWorkflowStage.INTERIOR);
         manualRoiEditor.setActive(
                 workflowStage == ReviewWorkflowStage.STRUCTURE);
         canvas.setManualRoiVisible(true);
 
-        switch (workflowStage) {
+        if (activateStage) switch (workflowStage) {
             case SETUP_AND_PLANE -> activatePlacementForStage();
             case MATCH -> activateMatchingForStage();
             case BORDER -> activateBorderForStage();
-            case INTERIOR -> activateInteriorForStage();
+            case INTERIOR -> {
+                activateInteriorForStage();
+                if (enteringInterior) {
+                    runCanvasEdit("Interior setup not started", () ->
+                            controller.startLocalWarpWithDefaultGridIfNeeded());
+                }
+            }
             case STRUCTURE -> activateStructureForStage();
             case ACCEPT_EXPORT -> {
                 activateInteriorForStage();
@@ -3553,15 +4789,19 @@ public final class SwingReviewPanel extends JPanel
                 }
             }
         }
-        if (workflowStage == ReviewWorkflowStage.BORDER && latestModel != null) {
+        final boolean retainedSelectionMode = stageSelectionModes.getOrDefault(checked, false);
+        selectDotsTool.setSelected(retainedSelectionMode);
+        canvas.setBoxSelectionEnabled(retainedSelectionMode);
+        canvas.restoreSelectedDotIds(stageDotSelections.getOrDefault(checked, java.util.Set.of()));
+        if (checked == ReviewWorkflowStage.SETUP_AND_PLANE && canvas.tissueSupportTracing()) {
+            canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
+            updateTissueCropDrawControls(canvas.tissueSupportTracePoints().size());
+        }
+        if ((workflowStage == ReviewWorkflowStage.BORDER
+                || workflowStage == ReviewWorkflowStage.INTERIOR) && latestModel != null) {
             final String notice = compactStatusText(latestModel);
             compactStatus.setText(notice);
             compactStatus.setToolTipText(notice);
-        }
-        if (workflowStage != ReviewWorkflowStage.BORDER
-                && latestModel != null
-                && latestModel.boundaryWarp().active()) {
-            showPausedBoundaryWarpNotice(latestModel);
         }
         if (latestModel != null) {
             updateToolSensitiveActionEnablement(latestModel);
@@ -3577,31 +4817,20 @@ public final class SwingReviewPanel extends JPanel
             accept.setEnabled(!latestModel.accepted()
                     && !transientEditing);
         }
+        updateStagePrimary(); updateReviewStates();
         updateBoundaryFitPanelVisibility();
         stageInspector.revalidate();
         stageInspector.repaint();
-    }
-
-    /** Drops only the unfinished trace; installed tissue support is state. */
-    private boolean discardUnfinishedCropTrace() {
-        if (workflowStage != ReviewWorkflowStage.SETUP_AND_PLANE
-                || !canvas.tissueSupportTracing()) {
-            return false;
-        }
-        canvas.cancelTissueSupportTrace();
-        final String notice = "Unfinished crop polygon discarded — reviewed cyan crop unchanged";
-        compactStatus.setText(ellipsize(notice, 92));
-        compactStatus.setToolTipText(notice);
-        tissueCropDrawStatus.setText(
-                "Automatic contrast or reviewer polygon");
-        tissueCropDrawStatus.setToolTipText(notice);
-        return true;
     }
 
     private void updateToolSensitiveActionEnablement(
             final ReviewViewModel model) {
         final boolean manual = model.reviewState().content()
                 .workflowMode().permitsManualEdits();
+        final var content = model.reviewState().content();
+        final boolean anyWarp = content.localWarp().isPresent()
+                || content.hemisphereWarp().isPresent()
+                || !content.manualSidePlacement().isIdentity();
         final boolean sideHandlesReady = manual
                 && model.orientation().confirmed()
                 && model.selectedAtlasContour()
@@ -3614,9 +4843,45 @@ public final class SwingReviewPanel extends JPanel
         seedAtlasLeftHandles.setEnabled(sideHandlesReady && pointsSelected);
         clearSelectedStructure.setEnabled(sideHandlesReady && pointsSelected
                 && hemisphereWarp && !model.structureAdjustment().active());
-        seedAtlasRightHandles.setEnabled(sideMeshReady && pointsSelected);
+        final boolean calculationRunning =
+                controller.manualWarpCalculationRunning();
+        updateInteriorDots.setEnabled(sideMeshReady && pointsSelected
+                && !calculationRunning);
         addInteriorPoint.setEnabled(manual && hemisphereWarp
-                && pointsSelected);
+                && pointsSelected && !calculationRunning);
+        toolbarClearWarp.setEnabled(manual && anyWarp
+                && workflowStage == ReviewWorkflowStage.SETUP_AND_PLANE);
+        updateInteriorPinButtons();
+    }
+
+    private void updateInteriorPinButtons() {
+        final var warp =
+                latestModel == null
+                        ? java.util.Optional.<ManualHemisphereWarp2D>empty()
+                        : latestModel.reviewState().content().hemisphereWarp();
+        final var id = canvas.selectedManualWarpControlId();
+        final boolean advancedInteriorActive = workflowStage
+                == ReviewWorkflowStage.INTERIOR
+                && advancedInteriorDisclosure.isSelected()
+                && canvas.interactionTool()
+                        == ReviewCanvas.InteractionTool.POINTS
+                && !controller.manualWarpCalculationRunning();
+        final var control =
+                warp.stream()
+                        .flatMap(w -> w.controls().stream())
+                        .filter(
+                                c ->
+                                        id.filter(c.id()::equals).isPresent()
+                                                && isInteriorPointControl(c))
+                        .findFirst();
+        pinInteriorPoint.setEnabled(
+                advancedInteriorActive && control.isPresent()
+                        && !warp.orElseThrow().anchored(
+                                control.orElseThrow().id()));
+        releaseInteriorPoint.setEnabled(
+                advancedInteriorActive && control.isPresent()
+                        && warp.orElseThrow().anchored(
+                                control.orElseThrow().id()));
     }
 
     private void activateMatchingForStage() {
@@ -3633,8 +4898,9 @@ public final class SwingReviewPanel extends JPanel
         if (hasWarp) {
             pointsTool.setSelected(true);
             canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
+            canvas.setManualWarpEditingEnabled(false);
             compactStatus.setText(
-                    "Clear warp or Undo local changes before coarse matching");
+                    "Applied warp retained. Clear warp or Undo local changes before coarse matching");
             return;
         }
         transformTool.setSelected(true);
@@ -3652,8 +4918,9 @@ public final class SwingReviewPanel extends JPanel
         if (hasWarp) {
             pointsTool.setSelected(true);
             canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
+            canvas.setManualWarpEditingEnabled(false);
             compactStatus.setText(
-                    "Clear warp or Undo local changes before coarse placement");
+                    "Applied warp retained. Clear warp or Undo local changes before coarse placement");
             return;
         }
         transformTool.setSelected(true);
@@ -3669,12 +4936,7 @@ public final class SwingReviewPanel extends JPanel
     private void activateBorderForStage() {
         borderTool.setSelected(true);
         canvas.setInteractionTool(ReviewCanvas.InteractionTool.BORDER);
-        if (latestModel != null && latestModel.boundaryWarp().active()) {
-            resumeBoundaryWarpInteraction();
-        } else {
-            compactStatus.setText(
-                    "Border is optional — prepare points or keep the current warp");
-        }
+        startBoundaryWarpDraft();
     }
 
     private void startBoundaryFitDraft() {
@@ -3704,8 +4966,8 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private void startBoundaryWarpDraft() {
-        runCanvasEdit("Border points not prepared",
-                () -> controller.startBoundaryWarp(
+        runCanvasEdit("Could not edit border points",
+                () -> controller.previewBoundaryWarpOnEntry(
                         activeWarpSide(), selectedBoundaryDensity(),
                         includeOppositeHalfRemnant.isSelected()));
     }
@@ -3717,15 +4979,16 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private void skipBoundaryWarpStage() {
+        if (controller.boundaryWarpState().loading()) return;
         if (latestModel != null && latestModel.boundaryWarp().active()) {
-            controller.cancelBoundaryWarp();
+            controller.discardBoundaryWarpDraft();
         }
         setWorkflowStage(ReviewWorkflowStage.INTERIOR);
-        final String notice = hasAppliedBorder(latestModel)
-                ? "Applied border kept — ready for Interior points"
-                : "Border skipped — installed placement and warp retained";
-        compactStatus.setText(notice);
-        compactStatus.setToolTipText(notice);
+        if (latestModel != null) {
+            final String status = compactStatusText(latestModel);
+            compactStatus.setText(status);
+            compactStatus.setToolTipText(status);
+        }
     }
 
     private void skipInteriorStage() {
@@ -3758,11 +5021,58 @@ public final class SwingReviewPanel extends JPanel
         }
     }
 
+    private AbstractButton primaryDelegate() {
+        return switch (workflowStage) {
+            case SETUP_AND_PLANE, STRUCTURE -> toolbarNext;
+            case MATCH -> latestModel != null && latestModel.boundaryFit().active() ? applyBoundaryFit : suggestBoundaryFit;
+            case BORDER -> latestModel != null && latestModel.reviewState().content().hasStackedPieceFit()
+                    ? skipBoundaryWarpStage : latestModel != null && latestModel.boundaryWarp().completePreview() ? applyBoundaryWarp
+                    : latestModel != null && latestModel.boundaryWarp().active() ? calculateBoundaryWarp : suggestBoundaryWarpPairs;
+            case INTERIOR -> applyInteriorStage;
+            case ACCEPT_EXPORT -> null;
+        };
+    }
+
+    private void updateStagePrimary() {
+        if (controller.isClosed()) return;
+        final AbstractButton delegate = primaryDelegate();
+        final boolean exportReady = manualRoiEditor.exportReady();
+        stagePrimary.setText(workflowStage == ReviewWorkflowStage.SETUP_AND_PLANE ? "Continue to Border"
+                : workflowStage == ReviewWorkflowStage.STRUCTURE ? "Review ROIs"
+                : workflowStage == ReviewWorkflowStage.ACCEPT_EXPORT ? "Export ROIs…" : delegate.getText());
+        stagePrimary.setEnabled(!displayGeometryBlocked && (delegate == null ? exportReady : delegate.isEnabled()));
+        stagePrimary.setToolTipText(stagePrimary.isEnabled() ? "Primary action for this stage"
+                : displayGeometryBlocked ? "Return to the registration plane and wait for its preview"
+                : delegate == null ? "Finish and select at least one ROI before exporting"
+                : delegate.getToolTipText() == null ? "Complete the required edits or preview for this stage first" : delegate.getToolTipText());
+        compactMeasured(stagePrimary);
+    }
+
+    private void stagePrimaryAction() {
+        final AbstractButton delegate = primaryDelegate();
+        if (delegate == null) manualRoiEditor.exportSelected(this);
+        else delegate.doClick();
+    }
+
+    private void updateReviewStates() {
+        if (controller.isClosed()) return;
+        overlayLegend.setText("<html><font color='" + colorHex(canvas.dimRegionColor()) + "'>■</font> Atlas · "
+                + "<font color='#00aabb'>■</font> Crop · <font color='" + colorHex(canvas.selectedRegionColor())
+                + "'>■</font> Guide · ROIs: numbered colors · Holes: red</html>");
+        final var snapshot = manualRoiSession.snapshot();
+        final String exported = lastExport == null ? "not exported" : controller.isExportCurrent(lastExport.context())
+                ? "current" : "completed · review edits since export";
+        reviewStates.setText("Alignment: " + (controller.isAccepted() ? "accepted" : "needs acceptance")
+                + "   |   ROIs: " + snapshot.exportableRois().size() + " ready / " + snapshot.rois().size() + " total"
+                + "   |   Export: " + exported);
+        reviewStates.setToolTipText("Alignment acceptance is separate from independent manual ROI completion. "
+                + (lastExport == null ? "No export has completed in this open review." : "Last export: " + lastExport.directory()));
+    }
+
     private void updateStageSkipLabel() {
         toolbarSkip.setText(switch (workflowStage) {
             case MATCH -> "Skip Match";
-            case BORDER -> hasAppliedBorder(latestModel)
-                    ? "Keep applied border" : "Skip Border";
+            case BORDER -> "Skip changes & continue";
             case INTERIOR -> "Skip Interior";
             case STRUCTURE -> "Skip Draw ROIs";
             case SETUP_AND_PLANE, ACCEPT_EXPORT -> "Skip step";
@@ -3770,19 +5080,69 @@ public final class SwingReviewPanel extends JPanel
         compactMeasured(toolbarSkip);
     }
 
-    private void showPausedBoundaryWarpNotice(
-            final ReviewViewModel model) {
-        final String notice = model.boundaryWarp().candidate().isPresent()
-                ? "Border preview paused — not installed; return to Border and "
-                        + "Apply border"
-                : "Border draft paused — return to Border to continue";
-        compactStatus.setText(ellipsize(notice, 92));
-        compactStatus.setToolTipText(notice);
+    private void activateInteriorForStage() {
+        closeAdvancedInterior();
+        activateLocalPointsMode();
     }
 
-    private void activateInteriorForStage() {
+    private void setAdvancedInteriorExpanded(final boolean expanded) {
+        advancedInteriorDisclosure.setSelected(expanded);
+        advancedInteriorDisclosure.setText(expanded
+                ? "Hide advanced" : "Advanced…");
+        advancedInteriorControls.setVisible(expanded);
+        if (!expanded) {
+            activateLocalPointsMode();
+        }
+        updateInteriorPinButtons();
+        advancedInteriorControls.revalidate();
+        advancedInteriorControls.repaint();
+    }
+
+    private void closeAdvancedInterior() {
+        advancedInteriorDisclosure.setSelected(false);
+        advancedInteriorDisclosure.setText("Advanced…");
+        advancedInteriorControls.setVisible(false);
+        advancedPointEditing.setSelected(false);
+        advancedPointEditing.setText("Advanced point editing…");
+        if (advancedPointForm != null) {
+            advancedPointForm.setVisible(false);
+        }
+        activateLocalPointsMode();
+    }
+
+    private void activateLocalPointsMode() {
+        panTool.setSelected(false);
+        transformTool.setSelected(false);
         pointsTool.setSelected(true);
         canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
+        canvas.setSingleTissuePane(true);
+        if (workflowStage == ReviewWorkflowStage.INTERIOR) {
+            canvas.setManualWarpEditingEnabled(true);
+        }
+        if (landmarkControls != null) {
+            landmarkControls.setVisible(false);
+        }
+        updateInteriorPinButtons();
+        if (advancedInteriorControls != null) {
+            advancedInteriorControls.revalidate();
+        }
+    }
+
+    private void activateLandmarkMode() {
+        if (controller.manualWarpCalculationRunning()) {
+            setInteriorActionStatus(
+                    "Landmark editing is unavailable while the Interior calculation is running. Cancel the calculation to keep editing.");
+            return;
+        }
+        panTool.setSelected(false);
+        transformTool.setSelected(false);
+        pointsTool.setSelected(false);
+        canvas.setInteractionTool(ReviewCanvas.InteractionTool.LANDMARKS);
+        canvas.setSingleTissuePane(false);
+        canvas.setManualWarpEditingEnabled(true);
+        landmarkControls.setVisible(true);
+        updateInteriorPinButtons();
+        advancedInteriorControls.revalidate();
     }
 
     private void activateStructureForStage() {
@@ -3797,7 +5157,12 @@ public final class SwingReviewPanel extends JPanel
 
     private void resuggestBoundaryControls() {
         try {
-            controller.resuggestTissueSupport();
+            final boolean manual = controller.state().content().reviewedTissueSupport()
+                    .filter(org.atlasalign.application.ReviewedTissueSupport::manuallyEdited).isPresent();
+            if (manual && JOptionPane.showConfirmDialog(this,
+                    "Replace your manually edited section outline with an automatic suggestion?\nAlignment Undo restores the current outline.",
+                    "Replace manual outline", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+            controller.resuggestTissueSupport(manual);
             activatePointsTool();
             setWrappedLabelText(landmarkCaptureStatus, wrappedHtml(
                     "Re-suggested the editable tissue crop from copied-image contrast."));
@@ -3811,9 +5176,8 @@ public final class SwingReviewPanel extends JPanel
         canvas.setTissueSupportEditing(false);
         pointsTool.setSelected(true);
         canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
-        canvas.startTissueSupportTrace();
-        compactStatus.setText(
-                "Draw crop — click around the tissue edge, then Finish polygon");
+        canvas.startTissueSupportTrace("Freehand".equals(sectionOutlineMode.getSelectedItem()));
+        compactStatus.setText("Draw section outline — shaded tissue is included; Finish outline to apply.");
     }
 
     private void finishTissueCropDrawing() {
@@ -3826,10 +5190,12 @@ public final class SwingReviewPanel extends JPanel
             return;
         }
         try {
-            controller.replaceTissueSupportWithPolygon(points);
-            canvas.cancelTissueSupportTrace();
-            compactStatus.setText(
-                    "Checking reviewer-drawn tissue crop…");
+            final var capturedDraft = canvas.sectionOutlineDraft();
+            compactStatus.setText("Checking section outline… draft kept until validation succeeds.");
+            controller.replaceTissueSupportWithTrace(points, () -> {
+                if (canvas.sectionOutlineDraft().equals(capturedDraft)) canvas.cancelTissueSupportTrace();
+                compactStatus.setText("Section outline applied — Alignment Undo restores the previous outline.");
+            });
         } catch (final RuntimeException error) {
             showError("Tissue crop not drawn", messageOf(error));
         }
@@ -3847,13 +5213,94 @@ public final class SwingReviewPanel extends JPanel
                         .ReviewedTissueSupport
                         .MINIMUM_CONTROLS_PER_COMPONENT);
         cancelTissueCropDraw.setEnabled(tracing);
+        undoSectionOutline.setEnabled(tracing && pointCount > 0);
         final String message = tracing
                 ? pointCount + " polygon point"
                         + (pointCount == 1 ? "" : "s")
-                        + " — click around the tissue edge"
-                : "Automatic contrast or reviewer polygon";
+                        + (canvas.sectionOutlineDraft().freehand() ? " — drag to extend; Finish to apply" : " — click to extend; Finish to apply")
+                : "Outline guides alignment; ROIs define exports.";
         tissueCropDrawStatus.setText(ellipsize(message, 42));
         tissueCropDrawStatus.setToolTipText(message);
+    }
+
+    private void updateInteriorDotStatus(final ReviewViewModel model) {
+        final String status = interiorDotStatusText(model);
+        setWrappedLabelText(interiorDotStatus, wrappedHtml(status));
+        interiorDotStatus.setToolTipText(status);
+    }
+
+    private void updateInteriorCalculationControls(
+            final boolean manual) {
+        final boolean running = controller.manualWarpCalculationRunning();
+        final boolean interior = workflowStage
+                == ReviewWorkflowStage.INTERIOR;
+        cancelInteriorCalculation.setVisible(interior && running);
+        cancelInteriorCalculation.setEnabled(interior && running);
+        addInteriorPoint.setEnabled(manual && !running
+                && pointsTool.isSelected()
+                && latestModel != null
+                && latestModel.reviewState().content().hemisphereWarp()
+                        .isPresent());
+        addInteriorPoint.setText(canvas.manualWarpPointPlacementArmed()
+                ? "Cancel add" : "Add dot");
+        updateInteriorDots.setEnabled(manual && !running
+                && pointsTool.isSelected()
+                && latestModel != null
+                && latestModel.orientation().confirmed());
+        interiorDotDensity.setEnabled(manual && !running
+                && pointsTool.isSelected());
+        if (landmarksMode != null) {
+            landmarksMode.setEnabled(manual && !running);
+        }
+        if (landmarkControls != null && running) {
+            // Render restores general enablement before applying the per-action
+            // fit gates. Never override those gates with an enable-all here.
+            setEnabledRecursively(landmarkControls, false);
+        }
+        applyInteriorStage.setEnabled(manual && !running);
+        skipInteriorStage.setEnabled(manual && !running);
+        if (interior && running) {
+            setInteriorActionStatus(
+                    "Calculating the Interior warp. Existing installed geometry stays active until it finishes.");
+        }
+        stageInspector.revalidate();
+        stageInspector.repaint();
+    }
+
+    private void setInteriorActionStatus(final String message) {
+        setWrappedLabelText(interiorActionStatus,
+                wrappedHtml(Objects.requireNonNull(message, "message")));
+        interiorActionStatus.setToolTipText(message);
+    }
+
+    private String interiorDotStatusText(final ReviewViewModel model) {
+        final var content = model.reviewState().content();
+        final var warp = content.hemisphereWarp().orElse(null);
+        final long leftCount = warp == null ? 0 : warp.controls().stream()
+                .filter(control -> control.atlasSide()
+                        == ManualHemisphereWarp2D.AtlasSide.LEFT)
+                .filter(SwingReviewPanel::isInteriorPointControl)
+                .count();
+        final long rightCount = warp == null ? 0 : warp.controls().stream()
+                .filter(control -> control.atlasSide()
+                        == ManualHemisphereWarp2D.AtlasSide.RIGHT)
+                .filter(SwingReviewPanel::isInteriorPointControl)
+                .count();
+        final boolean appliedBorder = hasAppliedBorder(model);
+        final String outlineStatus = outerBorderLocked(model)
+                ? appliedBorder ? "Outer border locked"
+                        : "Current outer outline locked (Border not applied)"
+                : "Outer outline not locked";
+        return "Interior dots — left " + leftCount + " • right "
+                + rightCount + " • " + outlineStatus;
+    }
+
+    private static boolean isInteriorPointControl(
+            final org.atlasalign.application.manual.ManualWarpControl control) {
+        return control.origin() == ManualWarpControlOrigin
+                        .REGULAR_INTERIOR_GRID
+                || control.origin() == ManualWarpControlOrigin
+                        .USER_PLACED_INTERIOR;
     }
 
     private String compactStatusText(final ReviewViewModel model) {
@@ -3866,33 +5313,36 @@ public final class SwingReviewPanel extends JPanel
             return "Checking manual outer-border pairs…";
         }
         if (workflowStage == ReviewWorkflowStage.BORDER
-                && model.boundaryWarp().safetyReport().isPresent()
-                && model.boundaryWarp().candidate().isEmpty()) {
-            return hasAppliedBorder(model)
-                    ? "New border changes not applied — keep the applied border to continue"
-                    : "Border changes not applied — edit the pairs or adjust Setup";
+                && model.boundaryWarp().previewFailed()) {
+            final String failedSides = boundaryFailureSideNames(
+                    model.boundaryWarp());
+            return "New border changes not applied"
+                    + (failedSides.isBlank() ? "" : " — " + failedSides)
+                    + "; current atlas stays visible. Adjust the affected dots and preview again.";
         }
         if (workflowStage == ReviewWorkflowStage.BORDER
                 && model.boundaryWarp().draft().isPresent()) {
             final long included = model.boundaryWarp().drafts().stream()
                     .flatMap(request -> request.matches().stream())
                     .filter(BoundaryFitMatch::included).count();
-            final String prefix = model.boundaryWarp().candidate().isPresent()
+            final String prefix = model.boundaryWarp().completePreview()
                     ? "Border preview — not installed • "
                     : "Border warp — ";
             return prefix + "click or drag atlas points to tissue • "
                     + included + " included across visible sides";
         }
-        if (workflowStage == ReviewWorkflowStage.BORDER
-                && model.boundaryWarp().recheckSuggested()) {
-            return "Plane changed — border warp retained; visually recheck its pairs";
+        if (workflowStage == ReviewWorkflowStage.BORDER && hasAppliedBorder(model)) {
+            return "Applied border retained — edit border points only if you want to change the fit";
         }
         if (workflowStage == ReviewWorkflowStage.BORDER) {
-            return "Border is optional — prepare points or keep the current warp";
+            return "Edit border points to prepare or resume the preview, or skip pending changes and continue";
         }
         if (workflowStage == ReviewWorkflowStage.MATCH
                 && model.boundaryFit().active()) {
             return "Match — choose an atlas number, then the same tissue-border position";
+        }
+        if (workflowStage == ReviewWorkflowStage.INTERIOR) {
+            return interiorDotStatusText(model);
         }
         if (workflowStage == ReviewWorkflowStage.ACCEPT_EXPORT) {
             return "Review & Export — check your named ROIs against the tissue before exporting";
@@ -3902,13 +5352,6 @@ public final class SwingReviewPanel extends JPanel
             return "Draw ROIs — " + snapshot.rois().size()
                     + " named • " + snapshot.exportableRois().size()
                     + " finished and selected for exact export";
-        }
-        if (workflowStage != ReviewWorkflowStage.BORDER
-                && model.boundaryWarp().active()) {
-            return model.boundaryWarp().candidate().isPresent()
-                    ? "Border preview paused — not installed; return to Border and "
-                            + "Apply border"
-                    : "Border draft paused — return to Border to continue";
         }
         final var optional = model.reviewState().content().hemisphereWarp();
         if (optional.isEmpty()) {
@@ -3925,6 +5368,7 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private void refreshManualRoiSummary() {
+        refreshWorkflowNotice();
         if (latestModel == null
                 || workflowStage != ReviewWorkflowStage.STRUCTURE) {
             return;
@@ -3935,9 +5379,6 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private void activatePointsTool() {
-        if (latestModel != null && latestModel.boundaryWarp().active()) {
-            controller.cancelBoundaryWarp();
-        }
         panTool.setSelected(false);
         pointsTool.setSelected(true);
         canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
@@ -3975,7 +5416,40 @@ public final class SwingReviewPanel extends JPanel
         }
     }
 
+    private void synchronizeBrowserPreferences(final AtlasGuideBrowser source) {
+        if (synchronizingBrowserPreferences || source == null) return;
+        synchronizingBrowserPreferences = true;
+        try {
+            final var preferences = source.preferenceSnapshot();
+            if (setupAtlasBrowser != source && setupAtlasBrowser != null) setupAtlasBrowser.restorePreferences(preferences);
+            if (roiAtlasBrowser != source && roiAtlasBrowser != null) roiAtlasBrowser.restorePreferences(preferences);
+        } finally { synchronizingBrowserPreferences = false; }
+    }
+
+    private void updateRegionBrowsers(final ReviewViewModel model) {
+        if (setupAtlasBrowser == null || roiAtlasBrowser == null) return;
+        final Integer id = model.selectedAtlasRegion().map(SelectedAtlasRegion::rootRegionId).orElse(null);
+        setupAtlasBrowser.setSelectedRegionId(id); roiAtlasBrowser.setSelectedRegionId(id);
+        final var plane = model.atlasPlaneLoading() ? null : model.atlasPlane().orElse(null);
+        if (plane == browserPresencePlane) return;
+        browserPresencePlane = plane;
+        final long generation = ++browserPresenceGeneration;
+        setupAtlasBrowser.setPlanePresentRegionIds(null); roiAtlasBrowser.setPlanePresentRegionIds(null);
+        if (plane == null) return;
+        java.util.concurrent.ForkJoinPool.commonPool().execute(() -> {
+            final java.util.Set<Integer> ids = new java.util.HashSet<>();
+            for (int label : plane.annotationId()) if (label > 0) ids.add(label);
+            SwingUtilities.invokeLater(() -> {
+                if (generation == browserPresenceGeneration && browserPresencePlane == plane) {
+                    setupAtlasBrowser.setPlanePresentRegionIds(ids); roiAtlasBrowser.setPlanePresentRegionIds(ids);
+                }
+            });
+        });
+    }
+
     private void renderSelectedTarget(final ReviewViewModel model) {
+        clearGuide.setEnabled(model.selectedAtlasRegion().isPresent()
+                && !model.structureAdjustment().active());
         final boolean previousUpdating = updating;
         updating = true;
         try {
@@ -4147,6 +5621,9 @@ public final class SwingReviewPanel extends JPanel
                 return String.format(Locale.ROOT,
                         "<b>REVIEWED_OUTLINE_MAP active</b> — the reviewed full-section boundary is exact by construction; all copied atlas ROIs use the same piecewise-affine map. Hash %s… Manual refinements below are applied afterward. This is reviewer-controlled geometry, not automatic confidence.",
                         exact.contentSha256().substring(0, 12));
+            }
+            if (warp instanceof org.atlasalign.application.manual.StackedPieceTransform2D) {
+                return ReviewController.STACKED_BORDER_STATUS;
             }
             final var legacy = (org.atlasalign.application.manual
                     .ManualOutlineWarp2D) warp;
@@ -4401,18 +5878,52 @@ public final class SwingReviewPanel extends JPanel
         return text.toString();
     }
 
-    private static String initialProposalText(
-            final ReviewViewModel model) {
-        if (model.reviewState().basis()
-                .initialPlaneProposal().isEmpty()) {
+    private static String setupPlaneOriginText(final ReviewViewModel model) {
+        final var basis = model.reviewState().basis();
+        final var initialization = basis.automaticPlaneInitialization();
+        if (basis.initialPlaneProposal().isEmpty()) {
+            return "<b>Starting plane unavailable.</b> Check the level and tilt below.";
+        }
+        final InitialPlaneProposal proposal = basis.initialPlaneProposal().orElseThrow();
+        final int level = proposal.coronalLevel().zeroBasedAnteriorPosteriorIndex();
+        if (basis.proposal().objectiveMode() == org.atlasalign.application.RegistrationObjectiveMode.PROVISIONAL_HALF_OUTLINE) {
+            return "<b>The tissue outline suggests one image half.</b> The atlas opened at the supplied level "
+                    + level + ". Check the level and placement.";
+        }
+        return switch (proposal.source()) {
+            case LOCAL_DEEPSLICE -> initialization.predictionApplied()
+                    ? String.format(Locale.ROOT,
+                            "<b>DeepSlice starting estimate.</b> Level %d with %.1f° left–right and %.1f° top–bottom tilt.",
+                            level, initialization.appliedTilt().sagittalDegrees(),
+                            initialization.appliedTilt().horizontalDegrees())
+                    : "<b>DeepSlice suggested level " + level
+                            + ".</b> The atlas opened at that level with zero tilt. Check both angles against the tissue.";
+            case HALF_SECTION_ATLAS_MATCH -> "<b>Half-section atlas match. Level " + level
+                    + ".</b> Check the fit, level, and anatomical side.";
+            case MANUAL_ONLY -> "<b>Supplied starting level " + level + ".</b> Automatic estimation was off.";
+            case MANUAL_FALLBACK -> proposal.fallbackReason().orElseThrow()
+                    == org.atlasalign.application.ManualFallbackReason.VIRTUAL_HALF_PREPARATION_MANUAL_REQUIRED
+                    ? "<b>Check the level manually.</b> Tissue shape needs review. The atlas opened at the supplied level "
+                            + level + "."
+                    : "<b>Check the level manually.</b> DeepSlice did not return an estimate. The atlas opened at the supplied level "
+                            + level + ".";
+        };
+    }
+
+    static String initialProposalText(final AlignmentReviewBasis basis) {
+        if (basis.initialPlaneProposal().isEmpty()) {
             return "Initial proposal provenance unavailable";
         }
-        final InitialPlaneProposal proposal = model.reviewState().basis()
-                .initialPlaneProposal().orElseThrow();
-        final var initialization = model.reviewState().basis()
-                .automaticPlaneInitialization();
-        if (proposal.source() == org.atlasalign.application.InitialPlaneSource
-                .MANUAL_ONLY) {
+        final InitialPlaneProposal proposal = basis.initialPlaneProposal().orElseThrow();
+        final var initialization = basis.automaticPlaneInitialization();
+        if (proposal.source() == InitialPlaneSource.HALF_SECTION_ATLAS_MATCH) {
+            return "<html><table width='" + CONTROL_TEXT_WIDTH
+                    + "'><tr><td><b>Half-section atlas match</b><br>The tissue outline and image features suggested level "
+                    + proposal.coronalLevel().zeroBasedAnteriorPosteriorIndex()
+                    + " and the starting placement. The cutting angles start at zero."
+                    + "<br>Confirm the anatomical side during review.</td></tr></table></html>";
+        }
+        if (proposal.source() == InitialPlaneSource.MANUAL_ONLY) {
             return "<html><table width='" + CONTROL_TEXT_WIDTH
                     + "'><tr><td><b>Registration mode: Manual-only</b>"
                     + "<br>Automatic proposal: not run — disabled for this session."
@@ -4581,6 +6092,10 @@ public final class SwingReviewPanel extends JPanel
         return new JLabel(wrappedHtml(text));
     }
 
+    private static JLabel wrappedLabel(final String text, final int textWidth) {
+        return new JLabel(wrappedHtml(text, textWidth));
+    }
+
     /** Re-measures a dynamic HTML label after its text begins to wrap. */
     private static void setWrappedLabelText(
             final JLabel label,
@@ -4594,7 +6109,11 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private static String wrappedHtml(final String text) {
-        return "<html><table width='" + CONTROL_TEXT_WIDTH
+        return wrappedHtml(text, CONTROL_TEXT_WIDTH);
+    }
+
+    private static String wrappedHtml(final String text, final int textWidth) {
+        return "<html><table width='" + textWidth
                 + "'><tr><td>" + text + "</td></tr></table></html>";
     }
 
@@ -4645,6 +6164,11 @@ public final class SwingReviewPanel extends JPanel
             row.add(button);
         }
         return row;
+    }
+
+    private static String colorHex(final Color color) { return String.format(java.util.Locale.ROOT, "#%06x", color.getRGB() & 0xffffff); }
+    private static <T extends JComponent> T displayOnly(final T control, final String name) {
+        control.setName(name); control.putClientProperty("displayOnlyControl", true); return control;
     }
 
     private static JPanel compactToolbarRow() {
@@ -4798,8 +6322,9 @@ public final class SwingReviewPanel extends JPanel
                     || value == ObservedAnatomicalHemisphere.RIGHT)) {
                 final boolean left = value
                         == ObservedAnatomicalHemisphere.LEFT;
-                activeAtlasLeft.setSelected(left);
-                activeAtlasRight.setSelected(!left);
+                setActiveAtlasSideSelection(left
+                        ? ManualHemisphereWarp2D.AtlasSide.LEFT
+                        : ManualHemisphereWarp2D.AtlasSide.RIGHT);
                 canvas.setActiveHemisphereSide(left
                         ? ManualHemisphereWarp2D.AtlasSide.LEFT
                         : ManualHemisphereWarp2D.AtlasSide.RIGHT);
@@ -4831,6 +6356,12 @@ public final class SwingReviewPanel extends JPanel
     }
 
     private void setHemisphereEnabled(final ReviewViewModel model) {
+        if (model.reviewState().content().hasStackedPieceFit()) {
+            hemisphereLeft.setEnabled(false);
+            hemisphereRight.setEnabled(false);
+            hemisphereUnsure.setEnabled(false);
+            return;
+        }
         final SectionGeometry geometry = model.geometry();
         if (geometry == SectionGeometry.PARTIAL_OR_DAMAGED) {
             hemisphereLeft.setEnabled(true);
@@ -4855,6 +6386,49 @@ public final class SwingReviewPanel extends JPanel
         hemisphereRight.setEnabled(confirmed && expectedRight);
         hemisphereUnsure.setEnabled(confirmed
                 && (expectedLeft || expectedRight));
+    }
+
+    private Optional<ManualHemisphereWarp2D.AtlasSide> suggestedHalfFitSide(
+            final ReviewViewModel model) {
+        return HalfFitSideSuggestion.atlasSideFor(
+                model.geometry(), model.orientation(),
+                model.observedHemisphere());
+    }
+
+    private void updateHalfFitSideSuggestion(
+            final ReviewViewModel model,
+            final ReviewSectionMode renderedMode) {
+        final boolean half = renderedMode == ReviewSectionMode.HALF;
+        halfFitSideSuggestion.setVisible(half);
+        if (!half) {
+            return;
+        }
+        final Optional<ManualHemisphereWarp2D.AtlasSide> fitSide =
+                suggestedHalfFitSide(model);
+        final String text;
+        if (fitSide.isEmpty()) {
+            text = "Choose Direct or Reflected, then use the detected image half for fitting; select L or R only when you know the anatomy.";
+        } else if (model.observedHemisphere()
+                == ObservedAnatomicalHemisphere.UNSURE) {
+            final String imageSide = model.geometry()
+                    == SectionGeometry.IMAGE_LEFT_HALF
+                    ? "image-left" : "image-right";
+            final String orientation = model.orientation().reflected()
+                    ? "Reflected" : "Direct";
+            text = "Suggested fit side: Atlas "
+                    + fitSide.orElseThrow().name().toLowerCase(Locale.ROOT)
+                    + " from the " + imageSide + " half under "
+                    + orientation + ". This is a fit suggestion; anatomical laterality remains unsure.";
+        } else {
+            text = "Selected visible anatomical side: "
+                    + model.observedHemisphere().name().toLowerCase(
+                            Locale.ROOT)
+                    + "; Border uses Atlas "
+                    + fitSide.orElseThrow().name().toLowerCase(Locale.ROOT)
+                    + ".";
+        }
+        setWrappedLabelText(halfFitSideSuggestion,
+                wrappedHtml(text, 260));
     }
 
     private static void group(

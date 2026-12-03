@@ -32,11 +32,13 @@ import java.util.concurrent.ThreadFactory;
 import java.util.function.Function;
 import javax.swing.AbstractAction;
 import javax.swing.JComponent;
+import javax.swing.SwingUtilities;
 import javax.swing.KeyStroke;
 import org.atlasalign.application.AtlasAnatomicalSide;
 import org.atlasalign.application.AtlasMembershipProjection;
 import org.atlasalign.application.AlignmentReviewState;
 import org.atlasalign.application.HalfAtlasCoverage;
+import org.atlasalign.application.HalfFitSideSuggestion;
 import org.atlasalign.application.LandmarkPair;
 import org.atlasalign.application.LandmarkRole;
 import org.atlasalign.application.ObservedAnatomicalHemisphere;
@@ -75,7 +77,7 @@ public final class ReviewCanvas extends JComponent {
     private static final double MINIMUM_ZOOM = 0.25;
     private static final double MAXIMUM_ZOOM = 16;
     private static final double BUTTON_ZOOM_FACTOR = 1.25;
-    private static final double HANDLE_HIT_RADIUS = 10;
+    private static final double HANDLE_HIT_RADIUS = 14;
     /** A compact visible ring with a forgiving, screen-space hit target. */
     static final double MANUAL_WARP_HIT_RADIUS = 7;
     static final int MANUAL_WARP_TARGET_DIAMETER = 9;
@@ -97,16 +99,27 @@ public final class ReviewCanvas extends JComponent {
 
     private final ReviewController controller;
     private final ExecutorService renderExecutor;
+    private final Object renderLock = new Object();
+    private RenderRequest pendingRender;
+    private RenderKey scheduledRenderKey;
+    private boolean renderWorkerScheduled;
+    private volatile boolean renderDisposed;
     private volatile ReviewViewModel model;
     private volatile BufferedImage previewImage;
+    private BufferedImage displayedChannelImage;
+    private boolean channelDisplayEnabled;
+    private boolean displayInspection;
+    private String channelDisplayLabel;
     private volatile BufferedImage overlayImage;
     private volatile PlacementLayers placementOverlays;
     private volatile BufferedImage beforeOverlayImage;
     private volatile BufferedImage boundaryWarpGhostImage;
     private volatile BufferedImage exportedRoiPreviewImage;
+    private volatile BufferedImage exportedRoiDimmingOverlay;
     private volatile BufferedImage atlasImage;
     private volatile RenderPaths renderPaths;
     private volatile RenderKey requestedRenderKey;
+    private volatile RenderKey installedRenderKey;
     /**
      * Bounded worker-owned cache. Each entry contains one anatomical side's
      * fully split tissue paths, so changing the left controls cannot force a
@@ -135,17 +148,33 @@ public final class ReviewCanvas extends JComponent {
     private double tissuePanY;
     private double atlasPanX;
     private double atlasPanY;
+    private boolean aspectRatioLocked = true;
+    private boolean outerBoundariesOnly;
+    private boolean atlasBoundariesVisible = true;
+    private PlacementTool placementTool = PlacementTool.ALL;
     private boolean landmarkLabelsVisible;
     private boolean deformationGridVisible;
     private boolean displacementLinesVisible = true;
     private boolean tissueClippingEnabled;
     private boolean tissueSupportEditing;
     private boolean tissueSupportTracing;
+    private boolean tissueSupportStrokeStartPending;
     private final List<Point2D> tissueSupportTrace = new ArrayList<>();
+    private final List<Integer> tissueSupportStrokeStarts = new ArrayList<>();
+    private boolean tissueSupportFreehand;
+    private boolean tissueSupportTraceVisible = true;
+    private boolean tissueSupportStrokeActive;
     private Color selectedRegionColor = SELECTED_REGION_COLOR;
     private Color dimRegionColor = DIM_REGION_COLOR;
     private float regionStrokeWidth = 1.25f;
     private boolean singleTissuePane;
+    private boolean manualRegionMode;
+
+    void setManualRegionMode(boolean enabled) {
+        cancelTransientGesture();
+        manualRegionMode = enabled;
+        repaint();
+    }
     private boolean boundaryFitEditingEnabled = true;
     private boolean boundaryWarpPreviewVisible;
     private boolean structureEditingEnabled;
@@ -155,6 +184,100 @@ public final class ReviewCanvas extends JComponent {
     private ComparisonMode comparisonMode = ComparisonMode.AFTER;
     private float overlayOpacity = 0.65f;
     private boolean spaceDown;
+    private boolean pointerOverCanvas;
+    private final java.awt.KeyEventDispatcher spacePanDispatcher = this::dispatchSpacePan;
+    private final java.beans.PropertyChangeListener activeWindowListener = event -> {
+        if (event.getNewValue() != SwingUtilities.getWindowAncestor(this)) spaceDown = false;
+    };
+    private boolean boxSelectionEnabled;
+    private boolean regionInspectionEnabled;
+    private final DotSelection dotSelection = new DotSelection();
+    private Map<String, Point2D> groupMoveStarts = Map.of();
+    private Point groupMoveScreenStart;
+    private Point2D groupMoveDelta = new Point2D(0, 0);
+    private Point inspectPointer;
+    private long inspectionGeneration;
+    private boolean inspectionRunning;
+    private RegionInspection inspectedRegion;
+    private RegionInspection cachedInspection;
+    private ReviewViewModel cachedInspectionModel;
+    private boolean cachedInspectionClip;
+    private final javax.swing.Timer inspectionTimer = new javax.swing.Timer(70, event -> inspectAtPointer());
+    private record RegionInspection(int id, String title, String detail, List<LineSegment> segments) { }
+
+    public void setBoxSelectionEnabled(boolean enabled) {
+        cancelTransientGesture();
+        boxSelectionEnabled = enabled;
+        if (!enabled) dotSelection.clear();
+        manualRoiLayer.setBoxSelectionEnabled(enabled);
+        repaint();
+    }
+    public boolean boxSelectionEnabled() { return boxSelectionEnabled; }
+    public void setRegionInspectionEnabled(boolean enabled) {
+        cancelTransientGesture(); regionInspectionEnabled = enabled;
+        inspectionGeneration++; inspectedRegion = null; inspectPointer = null;
+        inspectionTimer.stop(); repaint();
+    }
+    public boolean regionInspectionEnabled() { return regionInspectionEnabled; }
+    java.util.Set<String> selectedDotIds() {
+        if (manualRoiLayer.enabled()) return manualRoiLayer.selectedVertexIds();
+        return interactionTool == InteractionTool.BORDER ? selectedBorderIds() : dotSelection.ids();
+    }
+
+    private String selectedManualWarpControlId;
+    private Point2D pendingManualWarpTarget;
+    private long pendingManualWarpRevision = -1;
+
+    public java.util.Optional<String> selectedManualWarpControlId() {
+        return java.util.Optional.ofNullable(selectedManualWarpControlId);
+    }
+
+    private void selectManualWarpControl(String id) {
+        selectedManualWarpControlId = id;
+        pendingManualWarpTarget = null;
+        interactionListener.manualWarpControlSelected(id);
+        repaint();
+    }
+
+    private final java.util.Set<String> selectedBorderIds = new java.util.LinkedHashSet<>();
+
+    @Override public void addNotify() {
+        super.addNotify();
+        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(spacePanDispatcher);
+        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().addPropertyChangeListener("activeWindow", activeWindowListener);
+    }
+
+    @Override public void removeNotify() {
+        inspectionTimer.stop(); inspectPointer = null; inspectionGeneration++;
+        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(spacePanDispatcher);
+        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().removePropertyChangeListener("activeWindow", activeWindowListener);
+        spaceDown = false;
+        super.removeNotify();
+    }
+
+    private boolean dispatchSpacePan(final KeyEvent event) {
+        if (event.getKeyCode() != KeyEvent.VK_SPACE) return false;
+        final java.awt.Window window = SwingUtilities.getWindowAncestor(this);
+        if (window == null || window != SwingUtilities.getWindowAncestor(event.getComponent())) return false;
+        return handleSpacePanKey(event, pointerOverCanvas);
+    }
+
+    boolean handleSpacePanKey(final KeyEvent event, final boolean overCanvas) {
+        if (event.getID() == KeyEvent.KEY_RELEASED) { spaceDown = false; return false; }
+        if (event.getID() != KeyEvent.KEY_PRESSED || !overCanvas || event.isControlDown()
+                || event.isMetaDown() || event.isAltDown()) return false;
+        spaceDown = true;
+        // Observe Space in editors without consuming it: text entry stays normal.
+        return !(event.getComponent() instanceof javax.swing.text.JTextComponent);
+    }
+
+    public java.util.Set<String> selectedBorderIds() { return java.util.Set.copyOf(selectedBorderIds); }
+    void selectBorderPoint(final String id, final boolean toggle) {
+        if (!toggle) selectedBorderIds.clear();
+        if (!toggle || !selectedBorderIds.remove(id)) selectedBorderIds.add(id);
+        interactionListener.boundaryWarpMatchesSelected(selectedBorderIds());
+        repaint();
+    }
     private Point2D pendingAtlasPoint;
     private Point2D pendingBoundaryAtlasPoint;
     private String selectedBoundaryMatchId;
@@ -165,10 +288,15 @@ public final class ReviewCanvas extends JComponent {
             (atlasPoint, previewPoint) -> false;
 
     public ReviewCanvas(final ReviewController controller) {
+        this(controller, Executors.newSingleThreadExecutor(
+                daemonThreadFactory("atlasalign-review-render")));
+    }
+
+    ReviewCanvas(final ReviewController controller,
+            final ExecutorService renderExecutor) {
         this.controller = Objects.requireNonNull(
                 controller, "controller");
-        renderExecutor = Executors.newSingleThreadExecutor(
-                daemonThreadFactory("atlasalign-review-render"));
+        this.renderExecutor = Objects.requireNonNull(renderExecutor, "renderExecutor");
         interactionListener = new InteractionListener() {
             @Override
             public void translate(final double dx, final double dy) {
@@ -182,6 +310,25 @@ public final class ReviewCanvas extends JComponent {
         // tooltip here obscures the anatomy precisely while points are placed.
         setToolTipText(null);
         final MouseAdapter interaction = new MouseAdapter() {
+            @Override public void mouseEntered(final MouseEvent event) { pointerOverCanvas = true; }
+            @Override public void mouseExited(final MouseEvent event) {
+                pointerOverCanvas = false; inspectPointer = null; inspectedRegion = null;
+                inspectionGeneration++; inspectionTimer.stop();
+                manualRoiLayer.clearHover(); repaint();
+            }
+            @Override public void mouseMoved(final MouseEvent event) {
+                final boolean roiHoverChanged = manualRoiLayer.updateHover(
+                        event.getPoint(), manualRoiLayer.enabled()
+                                && paneAt(event.getPoint()) == Pane.TISSUE);
+                if (!regionInspectionEnabled) {
+                    if (roiHoverChanged) repaint();
+                    return;
+                }
+                inspectPointer = paneAt(event.getPoint()) == Pane.TISSUE ? event.getPoint() : null;
+                inspectionGeneration++; inspectedRegion = null;
+                if (inspectPointer != null && !inspectionTimer.isRunning()) inspectionTimer.start();
+                repaint();
+            }
             @Override
             public void mousePressed(final MouseEvent event) {
                 handleMousePressed(event);
@@ -202,6 +349,7 @@ public final class ReviewCanvas extends JComponent {
                 handleMouseWheel(event);
             }
         };
+        inspectionTimer.setRepeats(false);
         addMouseListener(interaction);
         addMouseMotionListener(interaction);
         addMouseWheelListener(interaction);
@@ -249,6 +397,50 @@ public final class ReviewCanvas extends JComponent {
                 spaceDown = false;
             }
         });
+        bindNudge(KeyEvent.VK_LEFT, -1, 0); bindNudge(KeyEvent.VK_RIGHT, 1, 0);
+        bindNudge(KeyEvent.VK_UP, 0, -1); bindNudge(KeyEvent.VK_DOWN, 0, 1);
+    }
+
+    private void bindNudge(final int key, final int dx, final int dy) {
+        for (int modifiers : new int[]{0, KeyEvent.SHIFT_DOWN_MASK}) {
+            final int step = modifiers == 0 ? 1 : 10;
+            final String action = "nudge-" + key + "-" + step;
+            getInputMap(WHEN_FOCUSED).put(KeyStroke.getKeyStroke(key, modifiers), action);
+            getActionMap().put(action, new AbstractAction() {
+                @Override public void actionPerformed(final ActionEvent event) {
+                    if (interactionTool == InteractionTool.TRANSFORM) translateSourcePixels(dx * step, dy * step);
+                }
+            });
+        }
+    }
+
+    public void translateSourcePixels(final double dx, final double dy) {
+        if (!precisionEditingAvailable()) return;
+        final var source = model.reviewState().basis().sourceSnapshot().metadata();
+        interactionListener.translate(dx * model.preview().width() / source.width(), dy * model.preview().height() / source.height());
+    }
+
+    public boolean precisionEditingAvailable() {
+        return model != null && !displayInspection && !regionInspectionEnabled && (!channelDisplayEnabled || displayedChannelImage != null)
+                && manualInteractionEnabled() && !hasLocalDeformation() && !exactBoundaryMapActive()
+                && !model.boundaryFit().active();
+    }
+
+    public Point2D transformPivot() {
+        final Selection selection = baseSelection();
+        if (selection == null) throw new IllegalStateException("Place the atlas before changing rotation or scale");
+        return selection.center;
+    }
+
+    public void rotateDegrees(final double degrees) {
+        if (!precisionEditingAvailable()) return;
+        interactionListener.rotateRadians(Math.toRadians(degrees), transformPivot());
+    }
+
+    public void scalePercent(final double x, final double y) {
+        if (!precisionEditingAvailable()) return;
+        final Selection selection = baseSelection();
+        interactionListener.scaleAxes(x / 100, (aspectRatioLocked ? x : y) / 100, selection.axisRadians, selection.center);
     }
 
     public void setInteractionListener(
@@ -257,11 +449,28 @@ public final class ReviewCanvas extends JComponent {
     }
 
     private boolean manualWarpEditingEnabled = true;
+    private boolean manualWarpCalculationPending;
 
     public void setManualWarpEditingEnabled(final boolean enabled) {
         manualWarpEditingEnabled = enabled;
         if (!enabled) cancelTransientGesture();
         repaint();
+    }
+
+    /** Keeps the installed dots visible while preventing overlapping edits. */
+    public void setManualWarpCalculationPending(final boolean pending) {
+        if (manualWarpCalculationPending == pending) {
+            return;
+        }
+        manualWarpCalculationPending = pending;
+        if (pending) {
+            cancelTransientGesture();
+        }
+        repaint();
+    }
+
+    boolean manualWarpCalculationPending() {
+        return manualWarpCalculationPending;
     }
 
     public boolean manualWarpEditingEnabled() {
@@ -274,11 +483,12 @@ public final class ReviewCanvas extends JComponent {
         // tool must preserve a physically held Space key, or a later pan drag
         // could accidentally become an atlas transform.
         if (interactionTool != checked) {
+            dotSelection.clear(); groupMoveStarts = Map.of();
             spaceDown = false;
         }
         interactionTool = checked;
         cancelPendingAtlasPoint();
-        cancelInteraction();
+        cancelInteractionAndNotify();
         if (model != null) {
             requestedRenderKey = renderKey(model, selectedRegionContour);
             scheduleCurrentRender();
@@ -293,7 +503,7 @@ public final class ReviewCanvas extends JComponent {
     public void setActiveHemisphereSide(
             final ManualHemisphereWarp2D.AtlasSide side) {
         activeHemisphereSide = Objects.requireNonNull(side, "side");
-        cancelInteraction();
+        cancelInteractionAndNotify();
         if (model != null) {
             requestedRenderKey = renderKey(model, selectedRegionContour);
             scheduleCurrentRender();
@@ -332,11 +542,17 @@ public final class ReviewCanvas extends JComponent {
 
     /** Starts a display-only polygon trace; no review revision is created. */
     public void startTissueSupportTrace() {
+        startTissueSupportTrace(false);
+    }
+
+    /** Re-entering a trace resumes authored points instead of replacing them. */
+    public void startTissueSupportTrace(final boolean freehand) {
         tissueSupportEditing = false;
         tissueSupportTracing = true;
-        tissueSupportTrace.clear();
+        tissueSupportFreehand = freehand;
+        tissueSupportTraceVisible = true;
         cancelInteraction();
-        interactionListener.tissueSupportTraceChanged(0);
+        interactionListener.tissueSupportTraceChanged(tissueSupportTrace.size());
         requestFocusInWindow();
         repaint();
     }
@@ -348,6 +564,8 @@ public final class ReviewCanvas extends JComponent {
         }
         tissueSupportTracing = false;
         tissueSupportTrace.clear();
+        tissueSupportStrokeStarts.clear();
+        tissueSupportStrokeActive = false;
         interactionListener.tissueSupportTraceChanged(0);
         repaint();
     }
@@ -360,22 +578,75 @@ public final class ReviewCanvas extends JComponent {
         return List.copyOf(tissueSupportTrace);
     }
 
+    public org.atlasalign.plugin.project.SectionOutlineDraft sectionOutlineDraft() {
+        return new org.atlasalign.plugin.project.SectionOutlineDraft(tissueSupportTrace,
+                tissueSupportStrokeStarts, tissueSupportFreehand, tissueSupportTracing);
+    }
+
+    public void restoreSectionOutlineDraft(final org.atlasalign.plugin.project.SectionOutlineDraft draft) {
+        tissueSupportTrace.clear(); tissueSupportTrace.addAll(draft.points());
+        tissueSupportStrokeStarts.clear(); tissueSupportStrokeStarts.addAll(draft.strokeStarts());
+        tissueSupportTracing = draft.drawing(); tissueSupportFreehand = draft.freehand();
+        tissueSupportStrokeActive = false;
+        interactionListener.tissueSupportTraceChanged(tissueSupportTrace.size());
+        repaint();
+    }
+
+    /** Pauses capture when navigating away; retained strokes stay checkpointable. */
+    public void setSectionOutlineDraftVisible(final boolean visible) {
+        tissueSupportTraceVisible = visible;
+        tissueSupportStrokeActive = false;
+        repaint();
+    }
+
+    public void undoSectionOutlineStroke() {
+        if (tissueSupportStrokeStarts.isEmpty()) return;
+        final int start = tissueSupportStrokeStarts.remove(tissueSupportStrokeStarts.size() - 1);
+        tissueSupportTrace.subList(start, tissueSupportTrace.size()).clear();
+        tissueSupportStrokeActive = false;
+        interactionListener.tissueSupportTraceChanged(tissueSupportTrace.size());
+        repaint();
+    }
+
+    private void addSectionOutlinePoint(final Point point, final boolean firstInStroke) {
+        final boolean beginsStroke = firstInStroke || tissueSupportStrokeStartPending;
+        if (paneAt(point) != Pane.TISSUE || !contains(sourceScreenMapping(), point)) return;
+        final Point2D previewPoint = sourceScreenMapping().screenToPreview(new Point2D(point.x, point.y));
+        if (tissueSupportTrace.size() >= org.atlasalign.plugin.project.SectionOutlineDraft.MAXIMUM_POINTS) return;
+        if (!tissueSupportTrace.isEmpty()) {
+            final Point2D previous = tissueSupportTrace.get(tissueSupportTrace.size() - 1);
+            if (previous.equals(previewPoint) || tissueSupportFreehand && !beginsStroke
+                    && Math.hypot(previous.x() - previewPoint.x(), previous.y() - previewPoint.y()) < 1.0) return;
+        }
+        if (beginsStroke) tissueSupportStrokeStarts.add(tissueSupportTrace.size());
+        tissueSupportStrokeStartPending = false;
+        tissueSupportTrace.add(previewPoint);
+        interactionListener.tissueSupportTraceChanged(tissueSupportTrace.size());
+        repaint();
+    }
+
     /**
      * Cancels an active display gesture without creating a revision.
      *
      * @return true only when this canvas owned an interaction to cancel
      */
     boolean cancelCurrentInteraction() {
+        if (dotSelection.dragging() || groupMoveScreenStart != null || !dotSelection.ids().isEmpty()) {
+            dotSelection.clear(); groupMoveStarts = Map.of(); groupMoveScreenStart = null;
+            selectedBorderIds.clear(); interactionListener.boundaryWarpMatchesSelected(java.util.Set.of());
+            repaint(); return true;
+        }
+        if (manualRoiLayer.clearSelection()) { repaint(); return true; }
         final boolean active = gesture != null || dragOrigin != null
                 || lastDragPoint != null || tissueClickOrigin != null
                 || manualWarpPointArmed
                 || pendingBoundaryAtlasPoint != null;
-        if (tissueSupportTracing) {
+        if (tissueSupportTracing && tissueSupportTraceVisible) {
             cancelTissueSupportTrace();
             return true;
         }
         if (active) {
-            cancelInteraction();
+            cancelInteractionAndNotify();
         } else if (model != null && model.boundaryFit().active()) {
             controller.cancelBoundaryFit();
             return true;
@@ -395,6 +666,9 @@ public final class ReviewCanvas extends JComponent {
                 .map(warp -> warp.controls().stream()
                         .filter(control -> displayIncludesSide(model,
                                 control.atlasSide()))
+                        .filter(control -> !manualWarpEditingEnabled
+                                || structureEditingEnabled
+                                || isInteriorPointControl(control))
                         .toList())
                 .orElse(List.of());
     }
@@ -437,6 +711,8 @@ public final class ReviewCanvas extends JComponent {
             return;
         }
         tissueClippingEnabled = enabled;
+        inspectedRegion = null; cachedInspection = null; inspectionGeneration++;
+        if (regionInspectionEnabled && inspectPointer != null) inspectionTimer.restart();
         if (model != null) {
             requestedRenderKey = renderKey(model, selectedRegionContour);
         }
@@ -494,6 +770,7 @@ public final class ReviewCanvas extends JComponent {
     }
 
     public void setSingleTissuePane(final boolean single) {
+        if (singleTissuePane == single) return;
         singleTissuePane = single;
         fitBothViews();
         repaint();
@@ -526,8 +803,23 @@ public final class ReviewCanvas extends JComponent {
         repaint();
     }
 
+    boolean atlasClippingVisibleForTests() {
+        return tissueClippingEnabled && !boundaryWarpPreviewVisible
+                && !(interactionTool == InteractionTool.TRANSFORM && !hasLocalDeformation());
+    }
+
     boolean boundaryWarpPreviewVisibleForTests() {
         return boundaryWarpPreviewVisible;
+    }
+
+    boolean completeBoundaryWarpGhostVisibleForTests() {
+        return shouldShowCompleteBoundaryWarpGhost();
+    }
+
+    private boolean shouldShowCompleteBoundaryWarpGhost() {
+        return boundaryWarpPreviewVisible && model != null
+                && model.boundaryWarp().completePreview()
+                && boundaryWarpGhostImage != null;
     }
 
     /** Display/interaction mode for one selected acronym-specific group. */
@@ -633,6 +925,46 @@ public final class ReviewCanvas extends JComponent {
         return comparisonMode;
     }
 
+    public boolean aspectRatioLocked() { return aspectRatioLocked; }
+    public void setAspectRatioLocked(final boolean locked) { aspectRatioLocked = locked; }
+    public boolean outerBoundariesOnly() { return outerBoundariesOnly; }
+    /** Display-only; never changes guide, geometry, saved masks or a render request. */
+    public void setAtlasBoundariesVisible(final boolean visible) {
+        atlasBoundariesVisible = visible;
+        repaint();
+    }
+    public boolean atlasBoundariesVisible() { return atlasBoundariesVisible; }
+    public void setOuterBoundariesOnly(final boolean outer) {
+        if (outerBoundariesOnly == outer) return;
+        outerBoundariesOnly = outer;
+        if (model != null) { requestedRenderKey = renderKey(model, selectedRegionContour); scheduleCurrentRender(); }
+        repaint();
+    }
+    public PlacementTool placementTool() { return placementTool; }
+    public void setPlacementTool(final PlacementTool tool) { placementTool = Objects.requireNonNull(tool); cancelTransientGesture(); repaint(); }
+
+    public org.atlasalign.plugin.project.ReviewUiState.Viewport viewport() {
+        return new org.atlasalign.plugin.project.ReviewUiState.Viewport(tissueZoom, tissuePanX, tissuePanY,
+                atlasZoom, atlasPanX, atlasPanY);
+    }
+
+    public void restoreViewport(final org.atlasalign.plugin.project.ReviewUiState.Viewport viewport) {
+        tissueZoom = viewport.tissueZoom(); tissuePanX = viewport.tissuePanX(); tissuePanY = viewport.tissuePanY();
+        atlasZoom = viewport.atlasZoom(); atlasPanX = viewport.atlasPanX(); atlasPanY = viewport.atlasPanY();
+        repaint();
+    }
+
+    public void requestChannelDisplay(final String label, final boolean inspection) {
+        channelDisplayEnabled = true; displayedChannelImage = null; channelDisplayLabel = label;
+        displayInspection = inspection; cancelTransientGesture(); repaint();
+    }
+
+    public void setChannelDisplay(final BufferedImage image, final String label) {
+        if (image != null && model != null && (image.getWidth() != model.preview().width()
+                || image.getHeight() != model.preview().height())) throw new IllegalArgumentException("Display image dimensions differ from review geometry");
+        displayedChannelImage = image; channelDisplayLabel = label; repaint();
+    }
+
     public void fitTissueView() {
         tissueZoom = 1;
         tissuePanX = 0;
@@ -681,6 +1013,7 @@ public final class ReviewCanvas extends JComponent {
     }
 
     public void setModel(final ReviewViewModel nextModel) {
+        if (renderDisposed) return;
         final Integer previousLevel = model == null ? null
                 : model.coronalLevel();
         final org.atlasalign.application.AtlasPlaneTilt previousTilt =
@@ -696,7 +1029,21 @@ public final class ReviewCanvas extends JComponent {
         final var previousTarget = model == null ? null
                 : model.selectedAtlasRegion();
         final ReviewPreview previousPreview = model == null ? null : model.preview();
+        if (model == null || model.reviewState().contentRevision() != nextModel.reviewState().contentRevision()
+                || !model.atlasPlane().equals(nextModel.atlasPlane())) {
+            inspectionGeneration++; inspectedRegion = null;
+        }
         model = Objects.requireNonNull(nextModel, "nextModel");
+        dotSelection.retain(selectablePreviewPoints().keySet());
+        if (pendingManualWarpRevision != nextModel.reviewState().contentRevision())
+            pendingManualWarpTarget = null;
+        if (selectedManualWarpControlId != null
+                && nextModel.reviewState().content().hemisphereWarp().stream()
+                        .flatMap(w -> w.controls().stream())
+                        .noneMatch(c -> c.id().equals(selectedManualWarpControlId))) {
+            selectedManualWarpControlId = null;
+            pendingManualWarpTarget = null;
+        }
         if (nextModel.boundaryFit().draft().isEmpty()
                 && nextModel.boundaryWarp().draft().isEmpty()) {
             selectedBoundaryMatchId = null;
@@ -725,24 +1072,34 @@ public final class ReviewCanvas extends JComponent {
                 .orElse(null);
         selectedRegionBoundaryCount = selectedRegionContour == null
                 ? 0 : selectedRegionContour.boundaryCount();
+        if (manualRegionMode) {
+            requestedRenderKey = null;
+            repaint();
+            return;
+        }
         final RenderKey key = renderKey(nextModel, selectedRegionContour);
+        final boolean changedRender = !key.equals(requestedRenderKey)
+                && !key.equals(installedRenderKey);
         requestedRenderKey = key;
-        exportedRoiPreviewImage = null;
-        // Keep no geometry from a different revision visible while the new
-        // immutable render request is being prepared off the EDT.
-        overlayImage = null;
-        placementOverlays = null;
-        beforeOverlayImage = null;
-        boundaryWarpGhostImage = null;
-        final var content = nextModel.reviewState().content();
-        atlasImage = nextModel.atlasPlane()
-                .filter(ignored -> content.outlineWarp().isEmpty()
-                        && content.hemisphereWarp().isEmpty()
-                        && content.localWarp().isEmpty())
-                .map(plane -> atlasImage(nextModel, plane,
-                        selectedRegionContour, activeHemisphereSide))
-                .orElse(null);
-        renderPaths = null;
+        if (changedRender) {
+            installedRenderKey = null;
+            exportedRoiPreviewImage = null; exportedRoiDimmingOverlay = null;
+            // Keep no geometry from a different revision visible while the new
+            // immutable render request is being prepared off the EDT.
+            overlayImage = null;
+            placementOverlays = null;
+            beforeOverlayImage = null;
+            boundaryWarpGhostImage = null;
+            final var content = nextModel.reviewState().content();
+            atlasImage = nextModel.atlasPlane()
+                    .filter(ignored -> content.outlineWarp().isEmpty()
+                            && content.hemisphereWarp().isEmpty()
+                            && content.localWarp().isEmpty())
+                    .map(plane -> atlasImage(nextModel, plane,
+                            selectedRegionContour, activeHemisphereSide))
+                    .orElse(null);
+            renderPaths = null;
+        }
         scheduleRender(nextModel, selectedRegionContour, key);
         repaint();
     }
@@ -750,7 +1107,7 @@ public final class ReviewCanvas extends JComponent {
     private void scheduleCurrentRender() {
         final ReviewViewModel current = model;
         final RenderKey key = requestedRenderKey;
-        if (current != null && key != null) {
+        if (!manualRegionMode && current != null && key != null) {
             scheduleRender(current, selectedRegionContour, key);
         }
     }
@@ -759,72 +1116,132 @@ public final class ReviewCanvas extends JComponent {
             final ReviewViewModel requestModel,
             final SelectedAtlasContour contour,
             final RenderKey key) {
-        renderExecutor.execute(() -> {
-            if (!key.equals(requestedRenderKey)) return;
+        synchronized (renderLock) {
+            if (renderDisposed) return;
+            if (key.equals(installedRenderKey)) {
+                pendingRender = null;
+                scheduledRenderKey = null;
+                return;
+            }
+            if (key.equals(scheduledRenderKey)) return;
+            pendingRender = new RenderRequest(requestModel, contour, key);
+            scheduledRenderKey = key;
+            if (renderWorkerScheduled) return;
+            renderWorkerScheduled = true;
+        }
+        try {
+            renderExecutor.execute(this::renderPendingRequests);
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            if (!renderDisposed) throw rejected;
+        }
+    }
+
+    private void renderPendingRequests() {
+        while (true) {
+            final RenderRequest request;
+            synchronized (renderLock) {
+                request = pendingRender;
+                pendingRender = null;
+                if (renderDisposed || request == null) {
+                    renderWorkerScheduled = false;
+                    return;
+                }
+            }
+            boolean publicationQueued = false;
             try {
-                final AtlasCoronalPlane plane = requestModel.atlasPlane()
-                        .orElse(null);
-                // All geometry-producing work belongs to this bounded worker.
-                // In particular, the warped overlay is rendered from the same
-                // immutable path cache consumed by paintComponent; repaint
-                // never scans annotation pixels or invokes a map operation.
-                final RenderPaths nextPaths = buildRenderPaths(
-                        requestModel, contour, key.gridVisible(),
-                        key.tissueClippingEnabled()
-                                && !key.placementPreview(),
-                        sidePathCache);
-                if (!key.equals(requestedRenderKey)) return;
-                final BufferedImage nextOverlay = plane == null ? null
-                        : renderOverlayImage(requestModel, nextPaths, contour,
-                                new Color(key.dimRegionArgb(), true),
-                                Float.intBitsToFloat(key.strokeWidthBits()));
-                final PlacementLayers nextPlacementOverlays = plane == null
-                        || !key.placementPreview() ? null
-                        : renderPlacementLayers(nextPaths,
-                                new Color(key.dimRegionArgb(), true),
-                                Float.intBitsToFloat(
-                                        key.strokeWidthBits()),
-                                contour != null,
-                                key.reviewSectionMode());
-                final BufferedImage nextBeforeOverlay = plane == null ? null
-                        : renderBoundaryImage(requestModel,
-                                nextPaths.beforeTissueBoundarySegments(),
-                                new Color(185, 185, 185, 180));
-                final BufferedImage nextAtlas = plane == null ? null
-                        : atlasImage(requestModel, plane, contour,
-                                key.activeHemisphereSide());
-                final BufferedImage nextBoundaryGhost = plane == null
-                        || !key.boundaryWarpPreviewVisible()
-                        ? null : renderBoundaryWarpGhost(
-                                requestModel, nextPaths,
-                                new Color(key.dimRegionArgb(), true),
-                                Float.intBitsToFloat(
-                                        key.strokeWidthBits()));
-                final BufferedImage nextExportedRoiPreview = plane == null
-                        || !key.exportedRoiPreviewVisible()
-                        ? null : exportedRoiPreviewImage(requestModel, plane);
-                javax.swing.SwingUtilities.invokeLater(() -> {
-                    if (!key.equals(requestedRenderKey)) {
-                        return;
-                    }
+                publicationQueued = renderRequest(
+                        request.model(), request.contour(), request.key());
+            } finally {
+                // A completed render remains in flight until its EDT callback
+                // installs or discards it. Refreshing the same model in that
+                // interval must not enqueue the same expensive render again.
+                if (!publicationQueued) renderFinished(request.key());
+            }
+        }
+    }
+
+    private boolean currentRender(final RenderKey key) {
+        return !renderDisposed && key.equals(requestedRenderKey);
+    }
+
+    private void renderFinished(final RenderKey key) {
+        synchronized (renderLock) {
+            if (pendingRender == null && key.equals(scheduledRenderKey)) {
+                scheduledRenderKey = null;
+            }
+        }
+    }
+
+    private boolean renderRequest(final ReviewViewModel requestModel,
+            final SelectedAtlasContour contour, final RenderKey key) {
+        if (!currentRender(key)) return false;
+        try {
+            final AtlasCoronalPlane plane = requestModel.atlasPlane()
+                    .orElse(null);
+            // All geometry-producing work belongs to this bounded worker.
+            // In particular, the warped overlay is rendered from the same
+            // immutable path cache consumed by paintComponent; repaint
+            // never scans annotation pixels or invokes a map operation.
+            final RenderPaths nextPaths = buildRenderPaths(
+                    requestModel, contour, key.gridVisible(),
+                    key.tissueClippingEnabled()
+                            && !key.placementPreview() && !key.boundaryWarpPreviewVisible(),
+                    key.outerBoundariesOnly() ? null : sidePathCache, key.outerBoundariesOnly());
+            if (!currentRender(key)) return false;
+            final BufferedImage nextOverlay = plane == null ? null
+                    : renderOverlayImage(requestModel, nextPaths, contour,
+                            new Color(key.dimRegionArgb(), true),
+                            Float.intBitsToFloat(key.strokeWidthBits()));
+            final PlacementLayers nextPlacementOverlays = plane == null
+                    || !key.placementPreview() ? null
+                    : renderPlacementLayers(nextPaths,
+                            new Color(key.dimRegionArgb(), true),
+                            Float.intBitsToFloat(
+                                    key.strokeWidthBits()),
+                            contour != null,
+                            key.reviewSectionMode());
+            final BufferedImage nextBeforeOverlay = plane == null ? null
+                    : renderBoundaryImage(requestModel,
+                            nextPaths.beforeTissueBoundarySegments(),
+                            new Color(185, 185, 185, 180));
+            final BufferedImage nextAtlas = plane == null ? null
+                    : atlasImage(requestModel, plane, contour,
+                            key.activeHemisphereSide());
+            final BufferedImage nextBoundaryGhost = plane == null
+                    || !key.boundaryWarpPreviewVisible()
+                    ? null : renderBoundaryWarpGhost(
+                            requestModel, nextPaths,
+                            Float.intBitsToFloat(
+                                    key.strokeWidthBits()));
+            final BufferedImage nextDimming = plane == null || !key.exportedRoiPreviewVisible()
+                    ? null : exportedRoiDimmingOverlay(requestModel, plane);
+            final BufferedImage nextExportedRoiPreview = nextDimming == null ? null
+                    : dimPreview(previewImage(requestModel.preview()), nextDimming);
+            javax.swing.SwingUtilities.invokeLater(() -> {
+                try {
+                    if (!currentRender(key)) return;
                     overlayImage = nextOverlay;
                     placementOverlays = nextPlacementOverlays;
                     beforeOverlayImage = nextBeforeOverlay;
                     atlasImage = nextAtlas;
                     boundaryWarpGhostImage = nextBoundaryGhost;
-                    exportedRoiPreviewImage = nextExportedRoiPreview;
+                    exportedRoiPreviewImage = nextExportedRoiPreview; exportedRoiDimmingOverlay = nextDimming;
                     renderPaths = nextPaths;
+                    installedRenderKey = key;
                     repaint();
-                });
-            } catch (final RuntimeException renderFailure) {
-                // A path that is outside a reviewed source domain is stale or
-                // invalid geometry, not a reason to terminate the render
-                // executor. Fail closed and let a newer model request replace
-                // this empty cache.
-                javax.swing.SwingUtilities.invokeLater(() -> {
-                    if (!key.equals(requestedRenderKey)) {
-                        return;
-                    }
+                } finally {
+                    renderFinished(key);
+                }
+            });
+            return true;
+        } catch (final RuntimeException renderFailure) {
+            // A path that is outside a reviewed source domain is stale or
+            // invalid geometry, not a reason to terminate the render
+            // executor. Fail closed and let a newer model request replace
+            // this empty cache.
+            javax.swing.SwingUtilities.invokeLater(() -> {
+                try {
+                    if (!currentRender(key)) return;
                     // Keep a previously installed cache when this was a
                     // display-only rerender; setModel already clears it for
                     // a new review revision. Otherwise expose an explicit
@@ -833,9 +1250,45 @@ public final class ReviewCanvas extends JComponent {
                         renderPaths = emptyRenderPaths();
                     }
                     repaint();
-                });
-            }
-        });
+                } finally {
+                    renderFinished(key);
+                }
+            });
+            return true;
+        }
+    }
+
+    /** Permanently release this review's worker; temporary removal keeps it usable. */
+    public void dispose() {
+        synchronized (renderLock) {
+            if (renderDisposed) return;
+            renderDisposed = true;
+            pendingRender = null;
+            scheduledRenderKey = null;
+            requestedRenderKey = null;
+        }
+        inspectionTimer.stop();
+        inspectionGeneration++;
+        inspectPointer = null;
+        inspectedRegion = null;
+        cachedInspection = null;
+        renderExecutor.shutdownNow();
+    }
+
+    static String boundaryWarpRenderIdentity(final BoundaryWarpViewState state) {
+        final String drafts = state.drafts().stream()
+                .map(request -> request.contentRevision() + ":" + request.targetSide()
+                        + ":" + request.matches().hashCode())
+                .collect(java.util.stream.Collectors.joining("|"));
+        return "complete=" + state.completePreview() + ":failed="
+                + state.previewFailed() + ":reports="
+                + state.safetyReports().hashCode() + "#" + drafts + "#"
+                + java.util.stream.Stream.of(
+                state.candidate(), state.secondaryCandidate())
+                .map(candidate -> candidate.map(value -> value.inputHash() + ":"
+                        + value.validatedWarp().diagnostics().contentSha256())
+                        .orElse("none"))
+                .collect(java.util.stream.Collectors.joining("|"));
     }
 
     private RenderKey renderKey(
@@ -861,11 +1314,7 @@ public final class ReviewCanvas extends JComponent {
                                 : contour.boundarySha256()))
                 .orElse("");
         final var plane = value.atlasPlane().orElse(null);
-        final String boundaryWarpDraftHash = value.boundaryWarp().drafts()
-                .stream().map(request -> request.contentRevision() + ":"
-                        + request.targetSide() + ":"
-                        + request.matches().hashCode())
-                .collect(java.util.stream.Collectors.joining("|"));
+        final String boundaryWarpDraftHash = boundaryWarpRenderIdentity(value.boundaryWarp());
         final String structureDraftHash = value.structureAdjustment()
                 .draft().map(StructureAdjustmentDraft::inputHash).orElse("")
                 + value.structureAdjustment().candidate()
@@ -878,7 +1327,7 @@ public final class ReviewCanvas extends JComponent {
                                         .contentSha256())
                         .orElse("");
         return new RenderKey(value.reviewState().contentRevision(),
-                value.coronalLevel(), content.atlasPlaneTilt(),
+                value.coronalLevel(), value.preview(), content.atlasPlaneTilt(),
                 content.orientation(), content.reviewSectionMode(),
                 content.observedHemisphere(), content.halfAtlasCoverage(),
                 activeHemisphereSide,
@@ -894,6 +1343,7 @@ public final class ReviewCanvas extends JComponent {
                 boundaryWarpPreviewVisible, exportedRoiPreviewVisible,
                 interactionTool == InteractionTool.TRANSFORM
                         && !hasLocalDeformation(),
+                outerBoundariesOnly,
                 dimRegionColor.getRGB(),
                 Float.floatToIntBits(regionStrokeWidth));
     }
@@ -912,6 +1362,12 @@ public final class ReviewCanvas extends JComponent {
             final boolean gridVisible,
             final boolean clipToTissue,
             final Map<SidePathCacheKey, List<LineSegment>> pathCache) {
+        return buildRenderPaths(requestModel, contour, gridVisible, clipToTissue, pathCache, false);
+    }
+
+    private static RenderPaths buildRenderPaths(final ReviewViewModel requestModel, final SelectedAtlasContour contour,
+            final boolean gridVisible, final boolean clipToTissue,
+            final Map<SidePathCacheKey, List<LineSegment>> pathCache, final boolean outerOnly) {
         final List<LineSegment> atlasSegments = contour == null
                 || !contour.isPresent()
                 ? List.of() : contourSegments(contour);
@@ -921,7 +1377,7 @@ public final class ReviewCanvas extends JComponent {
         final AtlasCoronalPlane plane = requestModel.atlasPlane()
                 .orElse(null);
         final List<LineSegment> atlasBoundarySegments = plane == null
-                ? List.of() : annotationBoundarySegments(plane);
+                ? List.of() : annotationBoundarySegments(plane, outerOnly);
         final List<LineSegment> tissueBoundarySegments = new ArrayList<>();
         final List<SidedLineSegment> sidedTissueBoundarySegments =
                 new ArrayList<>();
@@ -1197,9 +1653,14 @@ public final class ReviewCanvas extends JComponent {
      */
     private static List<LineSegment> annotationBoundarySegments(
             final AtlasCoronalPlane plane) {
+        return annotationBoundarySegments(plane, false);
+    }
+
+    private static List<LineSegment> annotationBoundarySegments(final AtlasCoronalPlane plane, final boolean outerOnly) {
         final int width = plane.width();
         final int height = plane.height();
         final int[] labels = plane.annotationId();
+        if (outerOnly) for (int index = 0; index < labels.length; index++) labels[index] = labels[index] == 0 ? 0 : 1;
         final List<LineSegment> result = new ArrayList<>();
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
@@ -1547,11 +2008,11 @@ public final class ReviewCanvas extends JComponent {
                 || content.halfAtlasCoverage().includesOppositeRemnant()) {
             return true;
         }
-        return switch (content.observedHemisphere()) {
-            case LEFT -> side == ManualHemisphereWarp2D.AtlasSide.LEFT;
-            case RIGHT -> side == ManualHemisphereWarp2D.AtlasSide.RIGHT;
-            case BOTH, UNSURE -> false;
-        };
+        return HalfFitSideSuggestion.atlasSideFor(
+                model.geometry(), content.orientation(),
+                content.observedHemisphere())
+                .filter(side::equals)
+                .isPresent();
     }
 
     private static void appendCachedSide(
@@ -1753,23 +2214,37 @@ public final class ReviewCanvas extends JComponent {
                     RenderingHints.KEY_INTERPOLATION,
                     RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             final ScreenMapping source = sourceScreenMapping();
-            drawPaneLabel(canvas, manualRoiLayer.previewSelected()
+            final boolean showCompleteBoundaryWarpGhost =
+                    shouldShowCompleteBoundaryWarpGhost();
+            drawPaneLabel(canvas, channelDisplayEnabled ? channelDisplayLabel : manualRegionMode
+                            ? "Section image" : manualRoiLayer.previewSelected()
                             ? "Manual ROI export preview — selected polygons bright • remaining image 20% • exact export uses source pixels"
                             : exportedRoiPreviewVisible
                             ? "Export preview — selected ROI bright • remaining tissue 20% • exact export uses source pixels"
                             : "Tissue + reviewer-controlled overlay",
                     0, sourcePaneWidth());
-            canvas.drawImage(exportedRoiPreviewVisible
+            canvas.drawImage(channelDisplayEnabled ? displayedChannelImage : exportedRoiPreviewVisible
                             && exportedRoiPreviewImage != null
                             ? exportedRoiPreviewImage : previewImage,
                     imageToScreen(source), null);
-            if (beforeOverlayImage != null
+            if (displayInspection || channelDisplayEnabled && displayedChannelImage == null) {
+                return;
+            }
+            if (manualRegionMode) {
+                manualRoiLayer.paint(canvas, source, PANE_LABEL_HEIGHT, sourcePaneWidth(),
+                        Math.max(1, getHeight() - PANE_LABEL_HEIGHT));
+                return;
+            }
+            if (channelDisplayEnabled && exportedRoiPreviewVisible && exportedRoiDimmingOverlay != null) {
+                canvas.drawImage(exportedRoiDimmingOverlay, imageToScreen(source), null);
+            }
+            if (atlasBoundariesVisible && beforeOverlayImage != null
                     && comparisonMode != ComparisonMode.AFTER) {
                 drawOverlayImage(canvas, beforeOverlayImage, source,
                         comparisonMode == ComparisonMode.COMPARE
                                 ? overlayOpacity * 0.45f : overlayOpacity);
             }
-            if (comparisonMode != ComparisonMode.BEFORE) {
+            if (atlasBoundariesVisible && comparisonMode != ComparisonMode.BEFORE) {
                 if (interactionTool == InteractionTool.TRANSFORM
                         && !hasLocalDeformation()
                         && placementOverlays != null) {
@@ -1777,21 +2252,23 @@ public final class ReviewCanvas extends JComponent {
                             overlayOpacity);
                 } else if (overlayImage != null) {
                     drawOverlayImage(canvas, overlayImage, source,
-                            overlayOpacity);
+                            showCompleteBoundaryWarpGhost
+                                    ? overlayOpacity * 0.25f : overlayOpacity);
                 }
             }
             if (boundaryFitEditingEnabled) {
                 drawBoundaryFitGhost(canvas, source);
             }
-            if (boundaryWarpPreviewVisible
-                    && boundaryWarpGhostImage != null) {
+            if (showCompleteBoundaryWarpGhost) {
                 drawOverlayImage(canvas, boundaryWarpGhostImage, source,
                         Math.min(1f, overlayOpacity * 0.85f));
             }
             drawReviewedBoundaryOnTissue(canvas, source);
             drawTissueSupportTrace(canvas, source);
             drawTissueSupportControls(canvas, source);
-            drawSelectedRegionOutlineOnTissue(canvas, source);
+            if (!showCompleteBoundaryWarpGhost) {
+                drawSelectedRegionOutlineOnTissue(canvas, source);
+            }
             drawStructureDraftGeometry(canvas, source);
             drawStructureGesturePreview(canvas, source);
             drawLocalWarpGrid(canvas, source);
@@ -1827,7 +2304,15 @@ public final class ReviewCanvas extends JComponent {
                 drawPaneLabel(canvas, "Atlas — wait for verified plane",
                         atlasPaneX(), sourcePaneWidth());
             }
+            dotSelection.paint(canvas);
+            drawInspection(canvas, source);
             drawStatus(canvas);
+            drawBoundaryWarpFailureLocations(canvas, source);
+            if (boxSelectionEnabled && !manualWarpCalculationPending) {
+                canvas.setColor(new Color(255, 220, 60));
+                canvas.drawString(selectedDotIds().size() + " dots selected · drag a selected dot to move · Esc clears",
+                        14, getHeight() - 12);
+            }
         } finally {
             canvas.dispose();
         }
@@ -2044,6 +2529,8 @@ public final class ReviewCanvas extends JComponent {
             final BoundaryWarpRequest request,
             final boolean inactiveSide) {
         for (final BoundaryFitMatch match : request.matches()) {
+            if (match.origin() == org.atlasalign.application.manual.BoundaryFitMatchOrigin.DELETED)
+                continue;
             final Point2D atlasPoint = boundaryFitGesturePoint(
                     match, true);
             final Point2D tissuePoint = boundaryFitGesturePoint(
@@ -2062,8 +2549,7 @@ public final class ReviewCanvas extends JComponent {
             canvas.drawLine(rounded(atlasScreen.x()),
                     rounded(atlasScreen.y()), rounded(tissueScreen.x()),
                     rounded(tissueScreen.y()));
-            final boolean selected = match.id().equals(
-                    selectedBoundaryMatchId);
+            final boolean selected = selectedBorderIds.contains(match.id());
             boundaryFitRing(canvas, atlasScreen,
                     inactiveSide ? new Color(170, 125, 70)
                             : new Color(255, 177, 38), selected);
@@ -2199,6 +2685,10 @@ public final class ReviewCanvas extends JComponent {
     private Point2D boundaryFitGesturePoint(
             final BoundaryFitMatch match,
             final boolean atlasEndpoint) {
+        if (!atlasEndpoint && groupMoveStarts.containsKey(match.id())) {
+            final var start = groupMoveStarts.get(match.id());
+            return new Point2D(start.x() + groupMoveDelta.x(), start.y() + groupMoveDelta.y());
+        }
         if (gesture == null || !match.id().equals(gesture.landmarkId)) {
             return atlasEndpoint ? match.atlasPreviewPoint()
                     : match.tissuePreviewPoint();
@@ -2284,6 +2774,142 @@ public final class ReviewCanvas extends JComponent {
                 distance(sample.point(), point) <= 1e-9);
     }
 
+    private Map<String, Point2D> selectablePreviewPoints() {
+        final var points = new LinkedHashMap<String, Point2D>();
+        if (model == null) return points;
+        if (interactionTool == InteractionTool.BORDER) {
+            model.boundaryWarp().drafts().forEach(request -> request.matches().stream()
+                    .filter(m -> m.origin() != org.atlasalign.application.manual.BoundaryFitMatchOrigin.DELETED)
+                    .forEach(m -> points.put(m.id(), m.tissuePreviewPoint())));
+        } else if (interactionTool == InteractionTool.POINTS && manualWarpEditingEnabled && !tissueSupportEditing && !structureEditingEnabled) {
+            visibleManualWarpControls().stream().filter(ReviewCanvas::isInteriorPointControl)
+                    .forEach(c -> points.put(c.id(), c.targetPoint()));
+        }
+        return points;
+    }
+
+    private void syncBoxSelection() {
+        if (interactionTool == InteractionTool.BORDER) {
+            selectedBorderIds.clear(); selectedBorderIds.addAll(dotSelection.ids());
+            interactionListener.boundaryWarpMatchesSelected(selectedBorderIds());
+        }
+    }
+    private void updateGroupMove(Point point) {
+        final var mapping = sourceScreenMapping();
+        final var start = mapping.screenToPreview(new Point2D(groupMoveScreenStart.x, groupMoveScreenStart.y));
+        final var end = mapping.screenToPreview(new Point2D(point.x, point.y));
+        groupMoveDelta = new Point2D(end.x() - start.x(), end.y() - start.y());
+    }
+
+    private void inspectAtPointer() {
+        if (renderDisposed || !regionInspectionEnabled || inspectPointer == null || model == null
+                || model.atlasPlaneLoading() || model.atlasPlane().isEmpty()) return;
+        if (inspectionRunning) { inspectionTimer.restart(); return; }
+        final var captured = model;
+        final long generation = inspectionGeneration;
+        final Point2D previewPoint = sourceScreenMapping().screenToPreview(
+                new Point2D(inspectPointer.x, inspectPointer.y));
+        final var hierarchy = controller.atlasHierarchy();
+        final boolean clip = tissueClippingEnabled;
+        final var cached = cachedInspectionModel == captured && cachedInspectionClip == clip ? cachedInspection : null;
+        inspectionRunning = true;
+        renderExecutor.execute(() -> {
+            RegionInspection result = null;
+            try {
+                if (renderDisposed) return;
+                final var plane = captured.atlasPlane().orElseThrow();
+                final var state = captured.reviewState();
+                final int id = inspectionRegionId(captured, previewPoint, clip);
+                if (id > 0 && cached != null && cached.id() == id) {
+                    result = cached;
+                } else if (id > 0) {
+                    var region = hierarchy.stream().filter(r -> r.id() == id).findFirst();
+                    String acronym = region.map(org.atlasalign.atlas.AtlasRegion::acronym).orElse("ID " + id);
+                    String name = region.map(org.atlasalign.atlas.AtlasRegion::name).orElse("Unlisted atlas label");
+                    final var contour = SelectedAtlasContour.from(plane,
+                            new SelectedAtlasRegion(id, acronym, name, java.util.Set.of(id)));
+                    final var mapped = new ArrayList<LineSegment>();
+                    final var sided = new ArrayList<SidedLineSegment>();
+                    appendMappedBoundarySegments(captured, contourSegments(contour), state, mapped, sided, null);
+                    final var lines = clip ? clipSegmentsToTissueSupport(captured, sided) : mapped;
+                    result = new RegionInspection(id, acronym + " — " + name,
+                            "Atlas region · ID " + id + " · alignment guide", List.copyOf(lines));
+                }
+            } catch (RuntimeException outsideField) { /* A failed display lookup must never affect the review. */ }
+            final var completed = result;
+            SwingUtilities.invokeLater(() -> {
+                inspectionRunning = false;
+                if (renderDisposed) return;
+                if (completed != null && model == captured) {
+                    cachedInspection = completed; cachedInspectionModel = captured; cachedInspectionClip = clip;
+                }
+                if (regionInspectionEnabled && generation == inspectionGeneration && model == captured) {
+                    inspectedRegion = completed; repaint();
+                } else if (regionInspectionEnabled && inspectPointer != null) inspectionTimer.restart();
+            });
+        });
+    }
+
+    /** Exact nearest-label lookup in the installed atlas field; ambiguous overlap has no label. */
+    static int inspectionRegionId(ReviewViewModel value, Point2D previewPoint, boolean clip) {
+        if (value.atlasPlaneLoading() || value.atlasPlane().isEmpty()
+                || previewPoint.x() < 0 || previewPoint.y() < 0
+                || previewPoint.x() >= value.preview().width() || previewPoint.y() >= value.preview().height()) return 0;
+        final var state = value.reviewState();
+        if (clip) {
+            final var reviewed = state.content().reviewedTissueSupport();
+            if (reviewed.isPresent()) {
+                if (!reviewed.orElseThrow().supportMask().contains(rounded(previewPoint.x()), rounded(previewPoint.y()))) return 0;
+            } else if (state.basis().segmentation().isPresent()) {
+                final var support = new TissueMaskEnvelope().fillInteriorHoles(state.basis().segmentation().orElseThrow().mask());
+                boolean supported = false;
+                for (var side : ManualHemisphereWarp2D.AtlasSide.values()) {
+                    if (containsWarpedTissueSupport(value, support, previewPoint, Optional.of(side))) supported = true;
+                }
+                if (!supported) return 0;
+            }
+        }
+        final var plane = value.atlasPlane().orElseThrow();
+        int result = 0;
+        for (var atlas : state.mapPreviewToAtlasCandidates(previewPoint)) {
+            if (!state.includesAtlasPoint(atlas)) continue;
+            int x = (int) Math.round(atlas.x()), y = (int) Math.round(atlas.y());
+            if (x < 0 || y < 0 || x >= plane.width() || y >= plane.height()) continue;
+            int id = plane.annotationId(x, y);
+            if (id <= 0) continue;
+            if (result != 0 && result != id) return 0;
+            result = id;
+        }
+        return result;
+    }
+
+    private void drawInspection(Graphics2D g, ScreenMapping mapping) {
+        if (!regionInspectionEnabled || inspectedRegion == null || inspectPointer == null) return;
+        final var copy = (Graphics2D) g.create();
+        copy.clipRect(0, PANE_LABEL_HEIGHT, sourcePaneWidth(), getHeight() - PANE_LABEL_HEIGHT);
+        copy.setColor(new Color(255, 230, 70, 245)); copy.setStroke(new BasicStroke(2.5f));
+        for (var segment : inspectedRegion.segments()) {
+            var a = mapping.previewToScreen(segment.first()); var b = mapping.previewToScreen(segment.second());
+            copy.draw(new java.awt.geom.Line2D.Double(a.x(), a.y(), b.x(), b.y()));
+        }
+        copy.setFont(copy.getFont().deriveFont(java.awt.Font.BOLD, 13f));
+        final var metrics = copy.getFontMetrics();
+        final int maxWidth = Math.max(80, sourcePaneWidth() - 32);
+        String title = inspectedRegion.title();
+        if (metrics.stringWidth(title) > maxWidth - 24) {
+            while (metrics.stringWidth(title + "…") > maxWidth - 24 && title.length() > 1)
+                title = title.substring(0, title.length() - 1);
+            title += "…";
+        }
+        final int width = Math.min(maxWidth, Math.max(metrics.stringWidth(title), metrics.stringWidth(inspectedRegion.detail())) + 24);
+        final int x = Math.max(8, Math.min(inspectPointer.x + 18, sourcePaneWidth() - width - 8));
+        final int y = Math.max(PANE_LABEL_HEIGHT + 8, Math.min(inspectPointer.y + 18, getHeight() - 64));
+        copy.setColor(new Color(20, 26, 34, 240)); copy.fillRoundRect(x, y, width, 52, 12, 12);
+        copy.setColor(new Color(255, 230, 70)); copy.drawString(title, x + 12, y + 21);
+        copy.setFont(copy.getFont().deriveFont(11f)); copy.setColor(Color.WHITE);
+        copy.drawString(inspectedRegion.detail(), x + 12, y + 40); copy.dispose();
+    }
+
     private void handleMousePressed(final MouseEvent event) {
         if (model == null) {
             return;
@@ -2296,12 +2922,21 @@ public final class ReviewCanvas extends JComponent {
         requestFocusInWindow();
         final Point point = event.getPoint();
         if (event.getButton() == MouseEvent.BUTTON2
-                || spaceDown || interactionTool == InteractionTool.PAN) {
+                || spaceDown || interactionTool == InteractionTool.PAN || displayInspection
+                || channelDisplayEnabled && displayedChannelImage == null) {
             if (paneAt(point) != Pane.NONE) {
                 dragOrigin = point;
                 lastDragPoint = point;
                 gesture = Gesture.pan(paneAt(point));
             }
+            return;
+        }
+        if (regionInspectionEnabled) {
+            if (event.getButton() == MouseEvent.BUTTON1 && inspectedRegion != null)
+                interactionListener.regionSelected(inspectedRegion.id());
+            return;
+        }
+        if (manualWarpCalculationPending) {
             return;
         }
         if (manualRoiLayer.enabled()
@@ -2310,32 +2945,44 @@ public final class ReviewCanvas extends JComponent {
             repaint();
             return;
         }
-        if (!manualInteractionEnabled()) {
+        if (manualRegionMode || !manualInteractionEnabled()) {
             return;
         }
-        if (tissueSupportTracing) {
-            if (paneAt(point) == Pane.TISSUE
-                    && contains(sourceScreenMapping(), point)) {
-                final Point2D previewPoint = sourceScreenMapping()
-                        .screenToPreview(new Point2D(point.x, point.y));
-                if (tissueSupportTrace.isEmpty()
-                        || !tissueSupportTrace.get(
-                                tissueSupportTrace.size() - 1)
-                                .equals(previewPoint)) {
-                    if (tissueSupportTrace.size()
-                            < ReviewedTissueSupport.MAXIMUM_CONTROLS) {
-                        tissueSupportTrace.add(previewPoint);
-                        interactionListener.tissueSupportTraceChanged(
-                                tissueSupportTrace.size());
-                    }
+        if (boxSelectionEnabled && event.getButton() == MouseEvent.BUTTON1
+                && paneAt(point) == Pane.TISSUE && !model.boundaryWarp().loading()
+                && (interactionTool == InteractionTool.BORDER || interactionTool == InteractionTool.POINTS)) {
+            final var points = selectablePreviewPoints();
+            final ScreenMapping mapping = sourceScreenMapping();
+            final String hit = points.entrySet().stream()
+                    .filter(e -> distance(mapping.previewToScreen(e.getValue()), point) <= MANUAL_WARP_HIT_RADIUS + 2)
+                    .min(java.util.Comparator.comparingDouble(e -> distance(mapping.previewToScreen(e.getValue()), point)))
+                    .map(Map.Entry::getKey).orElse(null);
+            if (hit == null) dotSelection.begin(point, DotSelection.additive(event));
+            else {
+                dotSelection.click(hit, DotSelection.additive(event));
+                if (interactionTool == InteractionTool.POINTS) selectManualWarpControl(hit);
+                if (!DotSelection.additive(event)) {
+                    final var starts = new LinkedHashMap<String, Point2D>();
+                    dotSelection.ids().forEach(id -> { if (points.containsKey(id)) starts.put(id, points.get(id)); });
+                    groupMoveStarts = Map.copyOf(starts); groupMoveScreenStart = point;
+                    groupMoveDelta = new Point2D(0, 0);
                 }
-                repaint();
+                syncBoxSelection();
+            }
+            repaint(); return;
+        }
+        if (tissueSupportTracing && tissueSupportTraceVisible) {
+            if (event.getButton() == MouseEvent.BUTTON1) {
+                final int before = tissueSupportTrace.size();
+                addSectionOutlinePoint(point, true);
+                tissueSupportStrokeActive = tissueSupportFreehand && paneAt(point) == Pane.TISSUE
+                        && contains(sourceScreenMapping(), point);
+                tissueSupportStrokeStartPending = tissueSupportStrokeActive && tissueSupportTrace.size() == before;
             }
             return;
         }
-        if (interactionTool == InteractionTool.POINTS) {
-            if (!manualWarpEditingEnabled) return;
-            if (tissueSupportEditing && paneAt(point) == Pane.TISSUE) {
+        if (interactionTool == InteractionTool.POINTS || interactionTool == InteractionTool.LANDMARKS) {
+            if (interactionTool == InteractionTool.POINTS && tissueSupportEditing && paneAt(point) == Pane.TISSUE) {
                 final ReviewedTissueSupport.Control crop =
                         tissueSupportControlAt(point);
                 if (event.isAltDown() && crop != null) {
@@ -2359,19 +3006,20 @@ public final class ReviewCanvas extends JComponent {
                     return;
                 }
             }
-            final Gesture manual = manualWarpGestureAt(point);
+            if (tissueSupportEditing || !manualWarpEditingEnabled) return;
+            final Gesture manual = interactionTool == InteractionTool.POINTS ? manualWarpGestureAt(point) : null;
             if (manual != null) {
                 gesture = manual;
                 dragOrigin = point;
                 return;
             }
-            final Gesture structure = structureWarpGestureAt(point);
+            final Gesture structure = interactionTool == InteractionTool.POINTS ? structureWarpGestureAt(point) : null;
             if (structure != null) {
                 gesture = structure;
                 dragOrigin = point;
                 return;
             }
-            if (manualWarpPointArmed && paneAt(point) == Pane.TISSUE
+            if (interactionTool == InteractionTool.POINTS && manualWarpPointArmed && paneAt(point) == Pane.TISSUE
                     && contains(sourceScreenMapping(), point)) {
                 manualWarpPointArmed = false;
                 final Point2D current = sourceScreenMapping().screenToPreview(
@@ -2421,8 +3069,9 @@ public final class ReviewCanvas extends JComponent {
                 boundaryWarpSideForMatch(boundary.landmarkId)
                         .ifPresent(interactionListener
                                 ::boundaryWarpSideActivated);
-                interactionListener.boundaryWarpMatchSelected(
-                        boundary.landmarkId);
+                final boolean toggle = event.isShiftDown() || event.isMetaDown() || event.isControlDown();
+                selectBorderPoint(boundary.landmarkId, toggle);
+                if (toggle) return;
                 if (event.isAltDown()) {
                     interactionListener.removeBoundaryWarpMatch(
                             boundary.landmarkId);
@@ -2498,6 +3147,11 @@ public final class ReviewCanvas extends JComponent {
     }
 
     private void handleMouseDragged(final MouseEvent event) {
+        if (tissueSupportTracing && tissueSupportTraceVisible && tissueSupportStrokeActive) {
+            addSectionOutlinePoint(event.getPoint(), false); return;
+        }
+        if (dotSelection.dragging()) { dotSelection.drag(event.getPoint()); repaint(); return; }
+        if (groupMoveScreenStart != null) { updateGroupMove(event.getPoint()); repaint(); return; }
         if (manualRoiLayer.enabled()
                 && manualRoiLayer.drag(event, sourceScreenMapping())) {
             repaint();
@@ -2524,12 +3178,34 @@ public final class ReviewCanvas extends JComponent {
             clampPan(gesture.pane);
             lastDragPoint = point;
         } else {
-            updateGesture(point, event.isShiftDown());
+            updateGesture(point, aspectRatioLocked || event.isShiftDown());
         }
         repaint();
     }
 
     private void handleMouseReleased(final MouseEvent event) {
+        if (tissueSupportTracing && tissueSupportTraceVisible && tissueSupportStrokeActive) {
+            addSectionOutlinePoint(event.getPoint(), false);
+            tissueSupportStrokeActive = false; repaint(); return;
+        }
+        if (dotSelection.dragging()) {
+            final var screen = new LinkedHashMap<String, Point2D>();
+            selectablePreviewPoints().forEach((id, p) -> screen.put(id, sourceScreenMapping().previewToScreen(p)));
+            dotSelection.finish(event.getPoint(), screen); syncBoxSelection(); repaint(); return;
+        }
+        if (groupMoveScreenStart != null) {
+            updateGroupMove(event.getPoint());
+            final var targets = new LinkedHashMap<String, Point2D>();
+            groupMoveStarts.forEach((id, p) -> targets.put(id,
+                    new Point2D(p.x() + groupMoveDelta.x(), p.y() + groupMoveDelta.y())));
+            final boolean moved = groupMoveScreenStart.distance(event.getPoint()) > 2;
+            groupMoveStarts = Map.of(); groupMoveScreenStart = null;
+            if (moved) {
+                if (interactionTool == InteractionTool.BORDER) interactionListener.moveBoundaryWarpTargets(targets);
+                else interactionListener.moveManualWarpControls(targets);
+            }
+            repaint(); return;
+        }
         if (manualRoiLayer.enabled()
                 && manualRoiLayer.release(event, sourceScreenMapping())) {
             repaint();
@@ -2581,7 +3257,7 @@ public final class ReviewCanvas extends JComponent {
             repaint();
             return;
         }
-        updateGesture(event.getPoint(), event.isShiftDown());
+        updateGesture(event.getPoint(), aspectRatioLocked || event.isShiftDown());
         final Gesture committed = gesture;
         dragOrigin = null;
         lastDragPoint = null;
@@ -2707,7 +3383,8 @@ public final class ReviewCanvas extends JComponent {
         for (int index = 0; index < selection.corners.length; index++) {
             final Point2D screen = mapping.previewToScreen(
                     selection.corners[index]);
-            if (distance(screen, point) <= HANDLE_HIT_RADIUS) {
+            if ((placementTool == PlacementTool.ALL || placementTool == PlacementTool.SCALE)
+                    && distance(screen, point) <= HANDLE_HIT_RADIUS) {
                 final Point2D pivot = selection.corners[(index + 2) % 4];
                 final Point2D start = mapping.screenToPreview(
                         new Point2D(point.x, point.y));
@@ -2718,7 +3395,8 @@ public final class ReviewCanvas extends JComponent {
         for (int index = 0; index < selection.edgeMidpoints.length; index++) {
             final Point2D screen = mapping.previewToScreen(
                     selection.edgeMidpoints[index]);
-            if (distance(screen, point) <= HANDLE_HIT_RADIUS) {
+            if ((placementTool == PlacementTool.ALL || placementTool == PlacementTool.SCALE)
+                    && distance(screen, point) <= HANDLE_HIT_RADIUS) {
                 final Point2D pivot = selection.edgeMidpoints[
                         (index + 2) % 4];
                 final Point2D start = mapping.screenToPreview(
@@ -2732,15 +3410,17 @@ public final class ReviewCanvas extends JComponent {
         }
         final Point2D rotationScreen = mapping.previewToScreen(
                 selection.rotationHandle);
-        if (distance(rotationScreen, point) <= HANDLE_HIT_RADIUS) {
+        if ((placementTool == PlacementTool.ALL || placementTool == PlacementTool.ROTATE)
+                && distance(rotationScreen, point) <= HANDLE_HIT_RADIUS) {
             final Point2D start = mapping.screenToPreview(
                     new Point2D(point.x, point.y));
             return Gesture.rotate(selection.center,
                     angle(selection.center, start));
         }
-        if (selection.screenPolygon(mapping).contains(point)
+        if ((placementTool == PlacementTool.ALL || placementTool == PlacementTool.MOVE)
+                && (selection.screenPolygon(mapping).contains(point)
                 || !disjoinedTransformEnabled()
-                && contains(mapping, point)) {
+                && contains(mapping, point))) {
             return Gesture.translate(mapping.screenToPreview(
                     new Point2D(point.x, point.y)));
         }
@@ -2810,6 +3490,7 @@ public final class ReviewCanvas extends JComponent {
                     : selectedPrincipalStructureControls()) {
                 if (distance(source.previewToScreen(control.targetPoint()),
                         point) <= MANUAL_WARP_HIT_RADIUS + 4) {
+                    selectManualWarpControl(control.id());
                     return Gesture.manualWarp(
                             control.id(), control.targetPoint());
                 }
@@ -2824,6 +3505,10 @@ public final class ReviewCanvas extends JComponent {
         for (final ManualHemisphereWarp2D.AtlasSide side
                 : manualWarpHitOrder()) {
             for (final ManualWarpControl control : warp.manualControls(side)) {
+                if (manualWarpEditingEnabled && !structureEditingEnabled
+                        && !isInteriorPointControl(control)) {
+                    continue;
+                }
                 if (structureEditingEnabled
                         && !isSelectedPrincipalStructureControl(control)) {
                     continue;
@@ -2834,12 +3519,21 @@ public final class ReviewCanvas extends JComponent {
                         activeHemisphereSide = side;
                         interactionListener.manualWarpSideActivated(side);
                     }
+                    selectManualWarpControl(control.id());
                     return Gesture.manualWarp(
                             control.id(), control.targetPoint());
                 }
             }
         }
         return null;
+    }
+
+    private static boolean isInteriorPointControl(
+            final ManualWarpControl control) {
+        return control.origin() == ManualWarpControlOrigin
+                        .REGULAR_INTERIOR_GRID
+                || control.origin() == ManualWarpControlOrigin
+                        .USER_PLACED_INTERIOR;
     }
 
     private boolean structureResizeHandleAt(final Point point) {
@@ -3107,6 +3801,9 @@ public final class ReviewCanvas extends JComponent {
         for (final BoundaryWarpRequest request
                 : model.boundaryWarp().drafts()) {
             for (final BoundaryFitMatch match : request.matches()) {
+                if (match.origin()
+                        == org.atlasalign.application.manual.BoundaryFitMatchOrigin.DELETED)
+                    continue;
                 final double atlasDistance = distance(
                         mapping.previewToScreen(
                                 match.atlasPreviewPoint()), point);
@@ -3359,6 +4056,8 @@ public final class ReviewCanvas extends JComponent {
                                 List.of(committed.landmarkId),
                                 List.of(committed.point));
                     } else {
+                        pendingManualWarpTarget = committed.point;
+                        pendingManualWarpRevision = model.reviewState().contentRevision();
                         interactionListener.moveManualWarpControlAndRefit(
                                 committed.landmarkId, committed.point);
                     }
@@ -3520,7 +4219,50 @@ public final class ReviewCanvas extends JComponent {
 
     /** Discards only the in-progress mouse gesture; installed state is kept. */
     public void cancelTransientGesture() {
+        dotSelection.cancel(); groupMoveStarts = Map.of(); groupMoveScreenStart = null;
+        manualRoiLayer.cancelGesture();
+        cancelInteractionAndNotify();
+    }
+
+    public void restoreSelectedDotIds(final java.util.Set<String> ids) {
+        if (manualRoiLayer.enabled()) {
+            manualRoiLayer.restoreSelectedVertexIds(ids); repaint(); return;
+        }
+        dotSelection.clear();
+        final var available = selectablePreviewPoints().keySet();
+        ids.stream().filter(available::contains).forEach(id -> dotSelection.click(id, true));
+        syncBoxSelection();
+        repaint();
+    }
+
+    public void setManualRoiTrimMode(final ManualRoiTrimMode mode) {
+        manualRoiLayer.setTrimMode(mode); repaint();
+    }
+
+    public void setManualRoiTrimPreview(final org.atlasalign.application.roi.ReviewerRoiSession.TrimPreview preview) {
+        manualRoiLayer.setTrimPreview(preview); repaint();
+    }
+
+    public ManualRoiTrimWorkspaceSnapshot manualRoiTrimWorkspace() { return manualRoiLayer.workspaceSnapshot(); }
+    public void manualRoiTrimWorkspace(final ManualRoiTrimWorkspaceSnapshot snapshot) {
+        manualRoiLayer.restoreWorkspace(snapshot); repaint();
+    }
+    public void restoreManualRoiTrimWorkspace(final ManualRoiTrimWorkspaceSnapshot snapshot) {
+        manualRoiTrimWorkspace(snapshot);
+    }
+    public boolean finishManualRoiTrimCutDraft() {
+        final boolean finished = manualRoiLayer.finishCutDraft(); repaint(); return finished;
+    }
+    public void restoreManualRoiSelectedVertexIds(final java.util.Set<String> ids) {
+        manualRoiLayer.restoreSelectedVertexIds(ids); repaint();
+    }
+
+    private void cancelInteractionAndNotify() {
+        final boolean addOneWasArmed = manualWarpPointArmed;
         cancelInteraction();
+        if (addOneWasArmed) {
+            interactionListener.manualWarpPointPlacementCancelled();
+        }
     }
 
     /** Keeps a panned image reachable without allowing a blank-only pane. */
@@ -3541,12 +4283,13 @@ public final class ReviewCanvas extends JComponent {
                 getHeight() - PANE_LABEL_HEIGHT);
         final double width = mapping.previewWidth() * mapping.scale();
         final double height = mapping.previewHeight() * mapping.scale();
-        final double offsetX = width <= paneWidth
-                ? fit.offsetX() : Math.max(paneLeft + paneWidth - width,
-                        Math.min(paneLeft, mapping.offsetX()));
-        final double offsetY = height <= paneHeight
-                ? fit.offsetY() : Math.max(paneTop + paneHeight - height,
-                        Math.min(paneTop, mapping.offsetY()));
+        // Permit panning even at Fit while keeping a strip of the image reachable.
+        final double visibleX = Math.min(32, Math.min(width, paneWidth));
+        final double visibleY = Math.min(32, Math.min(height, paneHeight));
+        final double offsetX = Math.max(paneLeft + visibleX - width,
+                Math.min(paneLeft + paneWidth - visibleX, mapping.offsetX()));
+        final double offsetY = Math.max(paneTop + visibleY - height,
+                Math.min(paneTop + paneHeight - visibleY, mapping.offsetY()));
         if (tissue) {
             tissuePanX = offsetX - fit.offsetX();
             tissuePanY = offsetY - fit.offsetY();
@@ -3754,11 +4497,14 @@ public final class ReviewCanvas extends JComponent {
             final boolean active = side == activeHemisphereSide;
             final Color originColor = active
                     ? new Color(255, 160, 60, 220)
-                    : new Color(255, 160, 60, 105);
+                    : new Color(255, 160, 60, 195);
             final Color targetColor = active
                     ? selectedRegionColor
-                    : withAlpha(selectedRegionColor, 115);
+                    : withAlpha(selectedRegionColor, 215);
             for (final ManualWarpControl control : warp.manualControls(side)) {
+                if (!structureEditingEnabled && !isInteriorPointControl(control)) {
+                    continue;
+                }
                 if (structureEditingEnabled
                         && !isSelectedStructureControl(control)) {
                     continue;
@@ -3772,7 +4518,8 @@ public final class ReviewCanvas extends JComponent {
                         control.sourcePoint());
                 final Point2D target = mapping.previewToScreen(
                         liveManualWarpPoint(control));
-                if (displacementLinesVisible && distance(source, target) > 0.5) {
+                if (structureEditingEnabled && displacementLinesVisible
+                        && distance(source, target) > 0.5) {
                     final java.awt.Stroke previous = canvas.getStroke();
                     canvas.setStroke(new BasicStroke(1.0f,
                             BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
@@ -3784,18 +4531,47 @@ public final class ReviewCanvas extends JComponent {
                             rounded(target.x()), rounded(target.y()));
                     canvas.setStroke(previous);
                 }
-                drawRing(canvas, source, selectedStructure
-                                ? new Color(255, 160, 60, 145)
-                                : fixedStructureFragment
-                                ? new Color(255, 160, 60, 65)
-                                : originColor,
-                        MANUAL_WARP_ORIGIN_DIAMETER);
+                if (structureEditingEnabled) {
+                    drawRing(canvas, source, selectedStructure
+                                    ? new Color(255, 160, 60, 145)
+                                    : fixedStructureFragment
+                                    ? new Color(255, 160, 60, 65)
+                                    : originColor,
+                            MANUAL_WARP_ORIGIN_DIAMETER);
+                }
                 drawRing(canvas, target, selectedStructure
                                 ? REVIEWED_BOUNDARY_COLOR
                                 : fixedStructureFragment
                                 ? new Color(90, 220, 255, 70)
                                 : targetColor,
                         MANUAL_WARP_TARGET_DIAMETER);
+                if (!structureEditingEnabled && warp.anchored(control.id())) {
+                    canvas.setColor(targetColor);
+                    canvas.fillOval(rounded(target.x()) - 2, rounded(target.y()) - 2, 4, 4);
+                }
+                if (dotSelection.contains(control.id()))
+                    drawRing(canvas, target, new Color(255, 220, 60), MANUAL_WARP_TARGET_DIAMETER + 7);
+                if (!structureEditingEnabled && control.id().equals(selectedManualWarpControlId)) {
+                    drawRing(canvas, target, Color.WHITE, MANUAL_WARP_TARGET_DIAMETER + 6);
+                    if (pendingManualWarpTarget != null) {
+                        final Point2D requested = mapping.previewToScreen(pendingManualWarpTarget);
+                        canvas.setColor(Color.YELLOW);
+                        canvas.drawLine(
+                                rounded(requested.x()) - 5,
+                                rounded(requested.y()) - 5,
+                                rounded(requested.x()) + 5,
+                                rounded(requested.y()) + 5);
+                        canvas.drawLine(
+                                rounded(requested.x()) - 5,
+                                rounded(requested.y()) + 5,
+                                rounded(requested.x()) + 5,
+                                rounded(requested.y()) - 5);
+                        canvas.drawString(
+                                "Requested position",
+                                rounded(requested.x()) + 8,
+                                rounded(requested.y()) - 8);
+                    }
+                }
             }
         }
     }
@@ -3951,7 +4727,7 @@ public final class ReviewCanvas extends JComponent {
     private void drawTissueSupportTrace(
             final Graphics2D canvas,
             final ScreenMapping mapping) {
-        if (!tissueSupportTracing || tissueSupportTrace.isEmpty()) {
+        if (!tissueSupportTraceVisible || !tissueSupportTracing || tissueSupportTrace.isEmpty()) {
             return;
         }
         final Path2D.Double path = new Path2D.Double();
@@ -3962,6 +4738,12 @@ public final class ReviewCanvas extends JComponent {
             final Point2D point = mapping.previewToScreen(
                     tissueSupportTrace.get(index));
             path.lineTo(point.x(), point.y());
+        }
+        if (tissueSupportTrace.size() >= 3) {
+            final Path2D.Double included = (Path2D.Double) path.clone();
+            included.closePath();
+            canvas.setColor(new Color(0, 220, 220, 55));
+            canvas.fill(included);
         }
         canvas.setColor(REVIEWED_BOUNDARY_COLOR);
         canvas.setStroke(new BasicStroke(1.8f));
@@ -4054,6 +4836,10 @@ public final class ReviewCanvas extends JComponent {
     }
 
     private Point2D liveManualWarpPoint(final ManualWarpControl control) {
+        if (groupMoveStarts.containsKey(control.id())) {
+            final var start = groupMoveStarts.get(control.id());
+            return new Point2D(start.x() + groupMoveDelta.x(), start.y() + groupMoveDelta.y());
+        }
         if (gesture != null && gesture.kind == GestureKind.MANUAL_WARP
                 && control.id().equals(gesture.landmarkId)) {
             return gesture.point;
@@ -4116,15 +4902,14 @@ public final class ReviewCanvas extends JComponent {
         final Point2D center = mapping.previewToScreen(selection.center);
         final Point2D rotation = mapping.previewToScreen(
                 selection.rotationHandle);
-        canvas.drawLine(rounded(center.x()), rounded(center.y()),
-                rounded(rotation.x()), rounded(rotation.y()));
-        for (final Point2D corner : corners) {
-            handle(canvas, corner, false);
+        if (placementTool == PlacementTool.ALL || placementTool == PlacementTool.ROTATE) {
+            canvas.drawLine(rounded(center.x()), rounded(center.y()), rounded(rotation.x()), rounded(rotation.y()));
+            handle(canvas, rotation, true);
         }
-        for (final Point2D edgeMidpoint : edgeMidpoints) {
-            handle(canvas, edgeMidpoint, false);
+        if (placementTool == PlacementTool.ALL || placementTool == PlacementTool.SCALE) {
+            for (final Point2D corner : corners) handle(canvas, corner, false);
+            for (final Point2D edgeMidpoint : edgeMidpoints) handle(canvas, edgeMidpoint, false);
         }
-        handle(canvas, rotation, true);
     }
 
     private Selection selection() {
@@ -4489,11 +5274,9 @@ public final class ReviewCanvas extends JComponent {
 
     private static ManualHemisphereWarp2D.AtlasSide visibleHalfSideOrNull(
             final ReviewViewModel model) {
-        return switch (model.reviewState().content().observedHemisphere()) {
-            case LEFT -> ManualHemisphereWarp2D.AtlasSide.LEFT;
-            case RIGHT -> ManualHemisphereWarp2D.AtlasSide.RIGHT;
-            case BOTH, UNSURE -> null;
-        };
+        return HalfFitSideSuggestion.atlasSideFor(
+                model.geometry(), model.orientation(),
+                model.observedHemisphere()).orElse(null);
     }
 
     private Selection selectionFromCorners(final Point2D[] corners) {
@@ -4555,31 +5338,80 @@ public final class ReviewCanvas extends JComponent {
                 new Color(255, 235, 40));
     }
 
+    /** Interior owns its instructions even when a Border draft is paused. */
+    Optional<String> interiorInstructionText() {
+        if (model == null || !manualWarpEditingEnabled
+                || structureEditingEnabled) {
+            return Optional.empty();
+        }
+        if (manualWarpCalculationPending) {
+            return Optional.of(
+                    "Interior calculation running — dots stay visible and locked");
+        }
+        if (interactionTool != InteractionTool.POINTS) {
+            return Optional.empty();
+        }
+        if (manualWarpPointArmed) {
+            return Optional.of(
+                    "Add Interior dot — click inside a supported atlas side; Escape cancels");
+        }
+        final var content = model.reviewState().content();
+        final boolean appliedBorder = content.hemisphereWarp().stream()
+                .flatMap(warp -> warp.controls().stream())
+                .anyMatch(control -> control.origin()
+                        == ManualWarpControlOrigin.ATLAS_TISSUE_BOUNDARY_PAIR);
+        final String locked = content.outerBorderLocked()
+                ? appliedBorder ? "Outer border locked"
+                        : "Current outer outline locked (Border not applied)"
+                : "Outer outline not locked";
+        return Optional.of("Interior dots — drag either side · " + locked);
+    }
+
     private void drawStatus(final Graphics2D canvas) {
+        if (regionInspectionEnabled) {
+            status(canvas, "Inspect regions — hover for the atlas name; this view does not edit anatomy.", new Color(255, 230, 70));
+            return;
+        }
+        if (boxSelectionEnabled && !manualWarpCalculationPending && !model.boundaryWarp().loading()) {
+            status(canvas, "Select dots — drag a rectangle · Shift / Command adds · drag a selected dot to move", new Color(130, 230, 255));
+            return;
+        }
+        final var interiorInstruction = interiorInstructionText();
+        if (interiorInstruction.isPresent()) {
+            status(canvas, interiorInstruction.orElseThrow(),
+                    manualWarpCalculationPending
+                            ? new Color(255, 220, 80)
+                            : new Color(130, 230, 255));
+            return;
+        }
         if (pendingBoundaryAtlasPoint != null) {
             status(canvas,
                     "Atlas border selected — Shift-click the matching cyan tissue border.",
                     new Color(255, 220, 80));
         } else if (boundaryWarpPreviewVisible
-                && model.boundaryWarp().safetyReport().isPresent()
-                && model.boundaryWarp().candidate().isEmpty()) {
+                && model.boundaryWarp().previewFailed()) {
             status(canvas,
-                    "Border changes not applied — showing the current atlas; requested dots remain editable.",
+                    boundaryFailureGuidance(model.boundaryWarp()),
                     new Color(255, 220, 80));
-        } else if (model.boundaryWarp().loading()) {
+        } else if (boundaryWarpPreviewVisible
+                && model.boundaryWarp().completePreview()) {
+            status(canvas,
+                    "Preview ready — compare the green border, then choose Apply warp.",
+                    new Color(170, 240, 110));
+        } else if (boundaryWarpPreviewVisible && model.boundaryWarp().loading()) {
             status(canvas, "Checking manual outer-border pairs…",
                     new Color(255, 220, 80));
-        } else if (model.boundaryWarp().draft().isPresent()) {
+        } else if (boundaryWarpPreviewVisible && model.boundaryWarp().draft().isPresent()) {
             final long included = model.boundaryWarp().drafts().stream()
                     .flatMap(request -> request.matches().stream())
                     .filter(BoundaryFitMatch::included).count();
             status(canvas, "Border warp — click or drag points; "
                     + included + " included across visible sides.",
                     new Color(130, 230, 255));
-        } else if (model.boundaryFit().loading()) {
+        } else if (boundaryFitEditingEnabled && model.boundaryFit().loading()) {
             status(canvas, "Checking completed border matches…",
                     new Color(255, 220, 80));
-        } else if (model.boundaryFit().draft().isPresent()) {
+        } else if (boundaryFitEditingEnabled && model.boundaryFit().draft().isPresent()) {
             final BoundaryFitDraft draft = model.boundaryFit().draft()
                     .orElseThrow();
             final String active = draft.activeAnchor()
@@ -4608,8 +5440,8 @@ public final class ReviewCanvas extends JComponent {
                     new Color(255, 180, 80));
         } else if (model.selectedAtlasRegion().isPresent()
                 && !manualWarpEditingEnabled) {
-            status(canvas, "Guide: " + model.selectedAtlasRegion().orElseThrow().acronym()
-                    + " — cyan points edit your ROI; atlas alignment stays fixed.", SELECTED_REGION_COLOR);
+            status(canvas, selectedGuideInstructionText().orElseThrow(),
+                    SELECTED_REGION_COLOR);
         } else if (model.selectedAtlasRegion().isPresent()
                 && interactionTool == InteractionTool.POINTS) {
             status(canvas, "Target: " + model.selectedAtlasRegion()
@@ -4671,6 +5503,15 @@ public final class ReviewCanvas extends JComponent {
         canvas.fillRect(x, 0, width, PANE_LABEL_HEIGHT);
         canvas.setColor(new Color(232, 232, 232));
         canvas.drawString(text, x + 8, 16);
+    }
+
+    Optional<String> selectedGuideInstructionText() {
+        if (model == null || model.selectedAtlasRegion().isEmpty()
+                || manualWarpEditingEnabled) return Optional.empty();
+        return Optional.of("Guide: " + model.selectedAtlasRegion().orElseThrow().acronym()
+                + (manualRoiEditingEnabled()
+                        ? " — draw ROIs; drag cyan points to edit."
+                        : " — atlas reference outline."));
     }
 
     private static void status(
@@ -4814,6 +5655,22 @@ public final class ReviewCanvas extends JComponent {
     static BufferedImage exportedRoiPreviewImage(
             final ReviewViewModel model,
             final AtlasCoronalPlane plane) {
+        final BufferedImage dimming = exportedRoiDimmingOverlay(model, plane);
+        return dimming == null ? null : dimPreview(previewImage(model.preview()), dimming);
+    }
+
+    private static BufferedImage dimPreview(final BufferedImage source, final BufferedImage dimming) {
+        final BufferedImage result = new BufferedImage(source.getWidth(), source.getHeight(), BufferedImage.TYPE_BYTE_GRAY);
+        final byte[] input = ((DataBufferByte) source.getRaster().getDataBuffer()).getData();
+        final byte[] output = ((DataBufferByte) result.getRaster().getDataBuffer()).getData();
+        for (int y = 0; y < source.getHeight(); y++) for (int x = 0; x < source.getWidth(); x++) {
+            final int index = y * source.getWidth() + x; final int intensity = Byte.toUnsignedInt(input[index]);
+            output[index] = (byte) (dimming.getRGB(x, y) >>> 24 == 0 ? intensity : Math.round(intensity * .20f));
+        }
+        return result;
+    }
+
+    static BufferedImage exportedRoiDimmingOverlay(final ReviewViewModel model, final AtlasCoronalPlane plane) {
         final SelectedAtlasRegion selection = model.selectedAtlasRegion()
                 .orElse(null);
         if (selection == null) {
@@ -4833,27 +5690,17 @@ public final class ReviewCanvas extends JComponent {
                 .tissueClippingEnabled()
                 ? projection.content().reviewedTissueSupport().orElseThrow()
                 : null;
-        final BufferedImage source = previewImage(model.preview());
-        final BufferedImage result = new BufferedImage(
-                source.getWidth(), source.getHeight(),
-                BufferedImage.TYPE_BYTE_GRAY);
-        final byte[] input = ((DataBufferByte) source.getRaster()
-                .getDataBuffer()).getData();
-        final byte[] output = ((DataBufferByte) result.getRaster()
-                .getDataBuffer()).getData();
+        final BufferedImage result = new BufferedImage(model.preview().width(), model.preview().height(), BufferedImage.TYPE_INT_ARGB);
         final int[] labels = plane.annotationId();
-        for (int y = 0; y < source.getHeight(); y++) {
-            for (int x = 0; x < source.getWidth(); x++) {
-                final int index = y * source.getWidth() + x;
+        for (int y = 0; y < result.getHeight(); y++) {
+            for (int x = 0; x < result.getWidth(); x++) {
                 boolean included = support == null || support.contains(x, y);
                 if (included) {
                     included = selectedAtlasMembership(
                             projection, selection, plane, labels,
                             new Point2D(x, y));
                 }
-                final int intensity = Byte.toUnsignedInt(input[index]);
-                output[index] = (byte) (included ? intensity
-                        : Math.round(intensity * 0.20f));
+                result.setRGB(x, y, included ? 0 : 0xcc000000);
             }
         }
         return result;
@@ -4940,100 +5787,34 @@ public final class ReviewCanvas extends JComponent {
         return image;
     }
 
-    /** Builds the nonlinear Border ghost entirely on the render worker. */
+    /** Render the exact proposed state through the same path mapper as Apply. */
     private static BufferedImage renderBoundaryWarpGhost(
             final ReviewViewModel model,
             final RenderPaths paths,
-            final Color dimColor,
             final float strokeWidth) {
-        final List<BoundaryGhost> ghosts = new ArrayList<>();
-        model.boundaryWarp().draft().ifPresent(request -> {
-            model.boundaryWarp().candidate().ifPresentOrElse(candidate -> {
-                if (!candidate.completesRequestedWarp()) {
-                    model.boundaryWarp().preview().ifPresent(preview ->
-                            ghosts.add(new BoundaryGhost(request,
-                                    preview.field()::mapPath, false,
-                                    BoundaryGhostKind.REQUESTED)));
-                }
-                ghosts.add(new BoundaryGhost(request,
-                        candidate.previewDeltaWarp()::mapPath, false,
-                        BoundaryGhostKind.AUDITED));
-            }, () -> model.boundaryWarp().preview().ifPresent(preview ->
-                    ghosts.add(new BoundaryGhost(request,
-                            preview.field()::mapPath, false,
-                            BoundaryGhostKind.REQUESTED))));
-        });
-        model.boundaryWarp().secondaryDraft().ifPresent(request -> {
-            model.boundaryWarp().secondaryCandidate().ifPresentOrElse(
-                    candidate -> {
-                        if (!candidate.completesRequestedWarp()) {
-                            model.boundaryWarp().secondaryPreview()
-                                    .ifPresent(preview -> ghosts.add(
-                                            new BoundaryGhost(request,
-                                                    preview.field()::mapPath,
-                                                    true,
-                                                    BoundaryGhostKind
-                                                            .REQUESTED)));
-                        }
-                        ghosts.add(new BoundaryGhost(request,
-                                candidate.previewDeltaWarp()::mapPath, true,
-                                BoundaryGhostKind.AUDITED));
-                    },
-                    () -> model.boundaryWarp().secondaryPreview()
-                            .ifPresent(preview -> ghosts.add(
-                                    new BoundaryGhost(request,
-                                            preview.field()::mapPath,
-                                            true,
-                                            BoundaryGhostKind.REQUESTED))));
-        });
-        if (ghosts.isEmpty()) {
-            return null;
-        }
-        final BufferedImage image = new BufferedImage(
-                model.preview().width(), model.preview().height(),
-                BufferedImage.TYPE_INT_ARGB);
+        if (!model.boundaryWarp().completePreview()) return null;
+        final List<org.atlasalign.application.manual.BoundaryWarpCandidate> candidates =
+                new ArrayList<>();
+        model.boundaryWarp().candidate().ifPresent(candidates::add);
+        model.boundaryWarp().secondaryCandidate().ifPresent(candidates::add);
+        if (candidates.isEmpty()) return null;
+        final BufferedImage image = new BufferedImage(model.preview().width(),
+                model.preview().height(), BufferedImage.TYPE_INT_ARGB);
         final Graphics2D canvas = image.createGraphics();
         try {
-            canvas.setComposite(AlphaComposite.SrcOver);
             canvas.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
                     RenderingHints.VALUE_ANTIALIAS_ON);
-            for (final BoundaryGhost ghost : ghosts) {
-                final ManualHemisphereWarp2D.AtlasSide side = ghost
-                        .request().targetSide();
-                final List<LineSegment> boundary = side
-                        == ManualHemisphereWarp2D.AtlasSide.LEFT
-                        ? paths.leftPlacementBoundarySegments()
-                        : paths.rightPlacementBoundarySegments();
-                final List<LineSegment> selected = side
-                        == ManualHemisphereWarp2D.AtlasSide.LEFT
-                        ? paths.leftPlacementContourSegments()
-                        : paths.rightPlacementContourSegments();
-                final boolean requested = ghost.kind()
-                        == BoundaryGhostKind.REQUESTED;
-                canvas.setStroke(requested
-                        ? new BasicStroke(strokeWidth,
-                                BasicStroke.CAP_ROUND,
-                                BasicStroke.JOIN_ROUND, 10f,
-                                new float[]{6f, 5f}, 0f)
-                        : new BasicStroke(Math.max(1.25f, strokeWidth),
-                                BasicStroke.CAP_ROUND,
-                                BasicStroke.JOIN_ROUND));
-                canvas.setColor(requested
-                        ? new Color(255, 178, 68,
-                                ghost.inactive() ? 75 : 185)
-                        : new Color(80, 225, 255,
-                                ghost.inactive() ? 90 : 220));
-                drawImageSegments(canvas, mapGhostSegments(
-                        ghost.mapper(), side, boundary));
-                if (!selected.isEmpty()) {
-                    canvas.setColor(requested
-                            ? new Color(255, 118, 32,
-                                    ghost.inactive() ? 75 : 200)
-                            : new Color(100, 245, 255,
-                                    ghost.inactive() ? 100 : 235));
-                    drawImageSegments(canvas, mapGhostSegments(
-                            ghost.mapper(), side, selected));
-                }
+            canvas.setStroke(new BasicStroke(Math.max(1.25f, strokeWidth)));
+            canvas.setColor(new Color(170, 240, 110, 235));
+            for (final var candidate : candidates) {
+                canvas.setStroke(new BasicStroke(Math.max(1.25f, strokeWidth)));
+                drawImageSegments(canvas, boundaryCandidateSegments(model,
+                        paths.atlasBoundarySegments(), candidate));
+                model.selectedAtlasContour().ifPresent(contour -> {
+                    canvas.setStroke(new BasicStroke(Math.max(2.0f, strokeWidth)));
+                    drawImageSegments(canvas, boundaryCandidateSegments(model,
+                            contourSegments(contour), candidate));
+                });
             }
         } finally {
             canvas.dispose();
@@ -5041,43 +5822,83 @@ public final class ReviewCanvas extends JComponent {
         return image;
     }
 
-    private record BoundaryGhost(
-            BoundaryWarpRequest request,
-            BoundaryGhostMapper mapper,
-            boolean inactive,
-            BoundaryGhostKind kind) {
-    }
-
-    private enum BoundaryGhostKind {
-        REQUESTED,
-        AUDITED
-    }
-
-    @FunctionalInterface
-    private interface BoundaryGhostMapper {
-        List<Point2D> mapPath(
-                ManualHemisphereWarp2D.AtlasSide side,
-                List<Point2D> path,
-                boolean closed);
-    }
-
-    private static List<LineSegment> mapGhostSegments(
-            final BoundaryGhostMapper mapper,
-            final ManualHemisphereWarp2D.AtlasSide side,
-            final List<LineSegment> segments) {
-        final List<LineSegment> mapped = new ArrayList<>();
-        for (final LineSegment segment : segments) {
-            final List<Point2D> path = mapper.mapPath(side,
-                    List.of(segment.first(), segment.second()), false);
-            Point2D previous = null;
-            for (final Point2D point : path) {
-                if (previous != null && !previous.equals(point)) {
-                    mapped.add(new LineSegment(previous, point));
-                }
-                previous = point;
-            }
+    private void drawBoundaryWarpFailureLocations(
+            final Graphics2D canvas,
+            final ScreenMapping mapping) {
+        if (!boundaryWarpPreviewVisible || model == null
+                || !model.boundaryWarp().previewFailed()) {
+            return;
         }
-        return List.copyOf(mapped);
+        final java.awt.Stroke previousStroke = canvas.getStroke();
+        final Color previousColor = canvas.getColor();
+        final java.awt.Font previousFont = canvas.getFont();
+        canvas.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_ON);
+        for (final BoundaryWarpSideState side : List.of(
+                model.boundaryWarp().primary(),
+                model.boundaryWarp().secondary())) {
+            final var report = side.safetyReport().orElse(null);
+            if (report == null || report.meshLocation().isEmpty()) continue;
+            final Point2D location = report.meshLocation().orElseThrow();
+            final Point2D screen = mapping.previewToScreen(location);
+            final int x = rounded(screen.x());
+            final int y = rounded(screen.y());
+            final String sideName = report.affectedSide()
+                    .or(() -> side.draft().map(BoundaryWarpRequest::targetSide))
+                    .map(value -> value.name().toLowerCase(java.util.Locale.ROOT))
+                    .orElse("atlas");
+            final String label = "Preview check · " + sideName;
+            canvas.setStroke(new BasicStroke(4.0f));
+            canvas.setColor(new Color(255, 255, 255, 235));
+            canvas.drawOval(x - 13, y - 13, 26, 26);
+            canvas.setStroke(new BasicStroke(2.5f));
+            canvas.setColor(new Color(210, 35, 43, 245));
+            canvas.drawOval(x - 11, y - 11, 22, 22);
+            canvas.drawLine(x - 16, y, x + 16, y);
+            canvas.drawLine(x, y - 16, x, y + 16);
+
+            final int labelWidth = canvas.getFontMetrics().stringWidth(label);
+            final int labelX = Math.max(4, Math.min(getWidth() - labelWidth - 14,
+                    x + 18));
+            final int labelY = Math.max(PANE_LABEL_HEIGHT + 18,
+                    Math.min(getHeight() - 8, y - 15));
+            canvas.setFont(previousFont.deriveFont(java.awt.Font.BOLD, 12.0f));
+            canvas.setColor(new Color(30, 25, 25, 220));
+            canvas.fillRoundRect(labelX - 5, labelY - 13,
+                    labelWidth + 10, 19, 6, 6);
+            canvas.setColor(Color.WHITE);
+            canvas.drawString(label, labelX, labelY);
+        }
+        canvas.setStroke(previousStroke);
+        canvas.setColor(previousColor);
+        canvas.setFont(previousFont);
+    }
+
+    private static String boundaryFailureGuidance(
+            final BoundaryWarpViewState state) {
+        final String sides = state.failedSides().stream()
+                .map(side -> "atlas "
+                        + side.name().toLowerCase(java.util.Locale.ROOT))
+                .collect(java.util.stream.Collectors.joining(" and "));
+        final String location = sides.isBlank() ? "the border preview"
+                : sides + " border preview";
+        return "New border changes were not applied — " + location
+                + " stopped. The current atlas is unchanged; adjust the affected dots, then preview again.";
+    }
+
+    static List<LineSegment> boundaryCandidateSegments(
+            final ReviewViewModel model, final List<LineSegment> atlasSegments,
+            final org.atlasalign.application.manual.BoundaryWarpCandidate candidate) {
+        final AlignmentReviewState current = model.reviewState();
+        final AlignmentReviewState proposed = new AlignmentReviewState(
+                current.basis(), current.content().withHemisphereWarpForProjection(
+                        Optional.of(candidate.validatedWarp())), current.contentRevision());
+        final List<LineSegment> mapped = new ArrayList<>();
+        final List<SidedLineSegment> sided = new ArrayList<>();
+        appendMappedBoundarySegments(model, atlasSegments, proposed, mapped, sided, null);
+        return sided.stream().filter(segment -> segment.atlasSide().orElse(null)
+                        == candidate.request().targetSide())
+                .map(SidedLineSegment::segment).toList();
     }
 
     private static void drawImageSegments(
@@ -5539,9 +6360,12 @@ public final class ReviewCanvas extends JComponent {
                 || Math.abs(point.y()) > 1e-12);
     }
 
+    public enum PlacementTool { ALL, MOVE, ROTATE, SCALE }
+
     public enum InteractionTool {
         TRANSFORM,
         BORDER,
+        LANDMARKS,
         POINTS,
         PAN
     }
@@ -5552,6 +6376,10 @@ public final class ReviewCanvas extends JComponent {
      * which use atlas-plane pixel-center coordinates.
      */
     public interface InteractionListener {
+
+        default void manualWarpControlSelected(String id) {}
+        default void moveManualWarpControls(Map<String, Point2D> targets) { }
+        default void moveBoundaryWarpTargets(Map<String, Point2D> targets) { }
 
         default void translate(final double dx, final double dy) { }
 
@@ -5619,6 +6447,9 @@ public final class ReviewCanvas extends JComponent {
 
         default void manualWarpPointSelected(final Point2D point) { }
 
+        /** Add-one mode was canceled by Escape, a button, or navigation. */
+        default void manualWarpPointPlacementCancelled() { }
+
         default void moveTissueSupportControl(
                 final String id,
                 final Point2D point) { }
@@ -5632,6 +6463,7 @@ public final class ReviewCanvas extends JComponent {
 
         /** Display-only feedback while the reviewer draws a crop polygon. */
         default void tissueSupportTraceChanged(final int pointCount) { }
+        default void regionSelected(final int regionId) { }
 
         default void landmarkSelected(final String id) { }
 
@@ -5666,6 +6498,9 @@ public final class ReviewCanvas extends JComponent {
         default void removeBoundaryWarpMatch(final String id) { }
 
         default void boundaryWarpMatchSelected(final String id) { }
+        default void boundaryWarpMatchesSelected(final java.util.Set<String> ids) {
+            boundaryWarpMatchSelected(ids.stream().findFirst().orElse(null));
+        }
 
         default void boundaryWarpSideActivated(
                 final ManualHemisphereWarp2D.AtlasSide side) { }
@@ -6006,9 +6841,13 @@ public final class ReviewCanvas extends JComponent {
             PlacementLayer right) {
     }
 
+    private record RenderRequest(ReviewViewModel model,
+            SelectedAtlasContour contour, RenderKey key) { }
+
     private record RenderKey(
             long contentRevision,
             int coronalLevel,
+            ReviewPreview preview,
             org.atlasalign.application.AtlasPlaneTilt planeTilt,
             org.atlasalign.application.AtlasOrientation orientation,
             ReviewSectionMode reviewSectionMode,
@@ -6032,6 +6871,7 @@ public final class ReviewCanvas extends JComponent {
             boolean boundaryWarpPreviewVisible,
             boolean exportedRoiPreviewVisible,
             boolean placementPreview,
+            boolean outerBoundariesOnly,
             int dimRegionArgb,
             int strokeWidthBits) {
     }

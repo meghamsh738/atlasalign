@@ -30,9 +30,11 @@ final class DeepSliceTestInstallation {
         final Path worker = root.resolve("worker/worker.py");
         Files.createDirectories(python.getParent());
         Files.createDirectories(worker.getParent());
+        final String interpreter = Path.of(System.getProperty(
+                "atlasalign.test.python", "/usr/bin/python3")).toAbsolutePath().toString();
         Files.writeString(
                 python,
-                "#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n",
+                "#!/bin/sh\nexec '" + interpreter.replace("'", "'\"'\"'") + "' \"$@\"\n",
                 StandardCharsets.UTF_8);
         if (!python.toFile().setExecutable(true, false) && !Files.isExecutable(python)) {
             throw new IOException("Could not make test Python executable");

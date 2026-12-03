@@ -1,6 +1,7 @@
 package org.atlasalign.atlas;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -13,7 +14,19 @@ public record AtlasRegion(
         String name,
         Integer parentId,
         int hemisphereId,
-        List<Integer> childIds) {
+        List<Integer> childIds,
+        String colorHexTriplet) {
+
+    /** Retains source compatibility for regions constructed before colors were exposed. */
+    public AtlasRegion(
+            final int id,
+            final String acronym,
+            final String name,
+            final Integer parentId,
+            final int hemisphereId,
+            final List<Integer> childIds) {
+        this(id, acronym, name, parentId, hemisphereId, childIds, null);
+    }
 
     public AtlasRegion {
         if (id <= 0) {
@@ -26,6 +39,14 @@ public record AtlasRegion(
                     "Parent atlas region ID must be positive");
         }
         childIds = List.copyOf(Objects.requireNonNull(childIds, "childIds"));
+        if (colorHexTriplet != null) {
+            final String checked = colorHexTriplet.trim();
+            if (!checked.matches("[0-9a-fA-F]{6}")) {
+                throw new IllegalArgumentException(
+                        "Official Allen region color must be six hexadecimal digits");
+            }
+            colorHexTriplet = checked.toUpperCase(Locale.ROOT);
+        }
     }
 
     private static String requireText(final String value, final String field) {

@@ -11,7 +11,8 @@ import org.atlasalign.core.Point2D;
  * transform object and content identity that was previewed.</p>
  */
 public sealed interface ReviewedOutlineTransform2D
-        permits ManualOutlineWarp2D, BoundaryAuthoritativeTransform2D {
+        permits ManualOutlineWarp2D, BoundaryAuthoritativeTransform2D,
+                StackedPieceTransform2D {
 
     CoordinateSpace2D sourceSpace();
 
@@ -20,6 +21,11 @@ public sealed interface ReviewedOutlineTransform2D
     Point2D apply(Point2D point);
 
     Point2D inverse(Point2D point);
+
+    /** Project connected contour segments with the interpolation used by this transform. */
+    default java.util.List<Point2D> mapPath(java.util.List<Point2D> points, boolean closed) {
+        return points.stream().map(this::apply).toList();
+    }
 
     int previewWidth();
 

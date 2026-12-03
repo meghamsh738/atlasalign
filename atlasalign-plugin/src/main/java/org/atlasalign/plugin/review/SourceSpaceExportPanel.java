@@ -32,7 +32,9 @@ import javax.swing.Scrollable;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 import org.atlasalign.application.AcceptedAlignmentSnapshot;
+import org.atlasalign.application.export.ExportSelection;
 import org.atlasalign.core.CalibrationFieldStatus;
+import org.atlasalign.core.SourceImageMetadata;
 import org.atlasalign.plugin.export.ExportCancelledException;
 import org.atlasalign.plugin.export.ExportRegionSelection;
 import org.atlasalign.plugin.export.SourceSpaceExportOptions;
@@ -65,6 +67,8 @@ final class SourceSpaceExportPanel extends JPanel {
     private final JLabel folder = new JLabel("No output folder selected");
     private final JButton chooseFolder = new JButton("Folder…");
     private final JButton export = new JButton("Export");
+    private final JButton useAsDefaults = new JButton("Use these as defaults");
+    private final JButton resetDefaults = new JButton("Reset saved defaults");
     private final JButton cancel = new JButton("Cancel");
     private final JButton back = new JButton("Back");
     private final JLabel calibrationWarning = new JLabel(" ");
@@ -78,30 +82,76 @@ final class SourceSpaceExportPanel extends JPanel {
                 return thread;
             });
     private final AtomicBoolean cancelled = new AtomicBoolean();
+    private final ReviewDefaultsPreferences defaultsPreferences;
+    private ReviewDefaultsPreferences.Snapshot savedDefaults;
+    private final SourceImageMetadata sourceMetadata;
+    private final ExportSelection initialExportSelection;
+    private boolean applySavedDefaults;
+    private ExportSelection lastSynchronizedControllerSelection;
+    private ExportSelection lastSynchronizedPanelSelection;
+    private long lastSynchronizedSelectionRevision;
+    private boolean lastSynchronizedSelectionWasExplicit;
     private AcceptedAlignmentSnapshot accepted;
     private Path selectedFolder;
     private boolean running;
+    private boolean displayGeometryBlocked;
+    private ExportSelectionPanel exportSelectionPanel;
 
     SourceSpaceExportPanel(
             final ReviewController controller,
             final SourceSpaceExportService exporter,
             final String sourceName,
             final Runnable backHandler) {
+        this(controller, exporter, sourceName, backHandler,
+                ReviewDefaultsPreferences.user());
+    }
+
+    SourceSpaceExportPanel(
+            final ReviewController controller,
+            final SourceSpaceExportService exporter,
+            final String sourceName,
+            final Runnable backHandler,
+            final ReviewDefaultsPreferences defaultsPreferences) {
         super(new BorderLayout(0, 6));
         this.controller = Objects.requireNonNull(controller, "controller");
         this.exporter = Objects.requireNonNull(exporter, "exporter");
         this.sourceName = Objects.requireNonNull(sourceName, "sourceName");
         this.backHandler = Objects.requireNonNull(backHandler, "backHandler");
+        this.defaultsPreferences = Objects.requireNonNull(defaultsPreferences,
+                "defaultsPreferences");
+        sourceMetadata = controller.state().basis().sourceSnapshot()
+                .metadata();
+        initialExportSelection = controller.exportSelection();
+        applySavedDefaults = !controller.exportSelectionWasExplicitlySet();
+        savedDefaults = this.defaultsPreferences.load();
         setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
         add(header(), BorderLayout.NORTH);
         add(content(), BorderLayout.CENTER);
         add(actions(), BorderLayout.SOUTH);
         wireActions();
-        cancel.setEnabled(false);
+        controller.bindAtlasExportOptions(this::currentExportOptions);
+        setRunningState(false);
+    }
+
+    void setDisplayGeometryBlocked(final boolean blocked) {
+        displayGeometryBlocked = blocked;
+        setRunningState(running);
+    }
+
+    private ReviewController.AtlasExportOptions currentExportOptions() {
+        return new ReviewController.AtlasExportOptions(choices.stream().map(choice -> ExportRegionSelection.from(
+                choice.region(), choice.includeDescendants().isSelected())).toList(),
+                new SourceSpaceExportOptions(combined.isSelected(), fullSourceMask.isSelected(), maskedSourceCrop.isSelected()));
+    }
+
+    private boolean exportReady() {
+        return !displayGeometryBlocked && !running && !choices.isEmpty()
+                && selectedFolder != null && accepted != null;
     }
 
     void setAcceptedAlignment(
             final AcceptedAlignmentSnapshot snapshot) {
+        synchronizeChannelSelection();
         accepted = Objects.requireNonNull(snapshot, "snapshot");
         final var calibration = snapshot.verifiedSource()
                 .metadata().calibration();
@@ -121,14 +171,21 @@ final class SourceSpaceExportPanel extends JPanel {
         status("Accepted revision " + snapshot.contentRevision()
                 + " — choose Allen regions to export", false);
         if (choices.isEmpty()) {
-            search.setText("DG");
-            runSearch();
+            if (applySavedDefaults) {
+                addSavedRegions();
+            }
+            if (choices.isEmpty()) {
+                search.setText("DG");
+                runSearch();
+            }
         }
+        setRunningState(running);
     }
 
     void acceptanceInvalidated() {
         cancelExport();
         accepted = null;
+        setRunningState(running);
         backHandler.run();
     }
 
@@ -153,6 +210,19 @@ final class SourceSpaceExportPanel extends JPanel {
                 "The canonical crop keeps every source value in its tight rectangle. The binary mask and Fiji ROI identify the irregular region; optional masked images zero only pixels outside that region.");
         panel.add(note);
         panel.add(calibrationWarning);
+        final ExportSelection initial = applySavedDefaults
+                ? savedDefaults.selectionFor(sourceMetadata,
+                        initialExportSelection)
+                : initialExportSelection;
+        exportSelectionPanel = new ExportSelectionPanel(sourceMetadata,
+                initial);
+        if (applySavedDefaults && savedDefaults.saved()) {
+            combined.setSelected(savedDefaults.combinedUnion());
+            fullSourceMask.setSelected(savedDefaults.fullSourceMask());
+            maskedSourceCrop.setSelected(savedDefaults.maskedImage());
+        }
+        rememberSynchronizedChannelSelection();
+        panel.add(exportSelectionPanel);
         return panel;
     }
 
@@ -204,6 +274,13 @@ final class SourceSpaceExportPanel extends JPanel {
         maskedSourceCrop.setToolTipText(
                 "Also write a derived C/Z/T-preserving crop with exact source values inside the region and numeric zero outside");
         panel.add(maskedSourceCrop);
+        final JPanel defaultsRow = new JPanel(new FlowLayout(
+                FlowLayout.LEADING, 4, 2));
+        useAsDefaults.setName("exportUseAsDefaults");
+        resetDefaults.setName("exportResetDefaults");
+        defaultsRow.add(useAsDefaults);
+        defaultsRow.add(resetDefaults);
+        panel.add(defaultsRow);
         final JPanel folderRow = new JPanel(new BorderLayout(4, 0));
         folder.setToolTipText("No output folder selected");
         folderRow.add(folder, BorderLayout.CENTER);
@@ -238,6 +315,9 @@ final class SourceSpaceExportPanel extends JPanel {
     }
 
     private void wireActions() {
+        combined.addItemListener(event -> controller.exportOptionsChanged());
+        fullSourceMask.addItemListener(event -> controller.exportOptionsChanged());
+        maskedSourceCrop.addItemListener(event -> controller.exportOptionsChanged());
         search.addActionListener(this::searchRequested);
         searchButton.addActionListener(this::searchRequested);
         addSelection.addActionListener(event -> addSelectedRegion());
@@ -249,6 +329,122 @@ final class SourceSpaceExportPanel extends JPanel {
         });
         export.addActionListener(event -> startExport());
         cancel.addActionListener(event -> cancelExport());
+        useAsDefaults.addActionListener(event -> saveAsDefaults());
+        resetDefaults.addActionListener(event -> resetSavedDefaults());
+    }
+
+    private void saveAsDefaults() {
+        if (running || displayGeometryBlocked) {
+            return;
+        }
+        try {
+            final ExportSelection selection = exportSelectionPanel.selection();
+            final List<String> regions = choices.stream()
+                    .map(choice -> choice.region().acronym()).toList();
+            defaultsPreferences.save(sourceMetadata, selection.channels(),
+                    regions, combined.isSelected(),
+                    fullSourceMask.isSelected(),
+                    maskedSourceCrop.isSelected());
+            savedDefaults = defaultsPreferences.load();
+            controller.setExportSelection(selection);
+            rememberSynchronizedChannelSelection();
+            status("Saved regions, compatible channel choices and output flags for new reviews", false);
+        } catch (final IllegalArgumentException error) {
+            status(error.getMessage(), true);
+        }
+    }
+
+    private void resetSavedDefaults() {
+        if (running || displayGeometryBlocked) {
+            return;
+        }
+        defaultsPreferences.reset();
+        savedDefaults = defaultsPreferences.load();
+        applySavedDefaults = false;
+        // Publish a view refresh so the quick-region strip drops saved choices.
+        controller.setExportSelection(controller.exportSelection());
+        rememberSynchronizedChannelSelection();
+        status("Saved defaults cleared. Current review selections stay as they are.", false);
+    }
+
+    /**
+     * Reconcile ordinary ROI-export choices when this inspector is entered.
+     * The panel is constructed at review launch, before users may make an
+     * explicit channel choice in the ordinary ROI export flow.
+     */
+    private void synchronizeChannelSelection() {
+        if (exportSelectionPanel == null) {
+            return;
+        }
+        final ExportSelection controllerSelection = controller.exportSelection();
+        final boolean explicit = controller.exportSelectionWasExplicitlySet();
+        final long selectionRevision = controller.exportSelectionRevision();
+        final ExportSelection panelSelection = currentPanelSelection();
+        // Defaults can be changed in the ordinary ROI editor after this
+        // panel is constructed; refresh them on every entry for region loading.
+        savedDefaults = defaultsPreferences.load();
+        final ExportSelection synchronizedSelection = selectionForEntry(
+                panelSelection, lastSynchronizedPanelSelection,
+                controllerSelection, lastSynchronizedControllerSelection,
+                explicit, lastSynchronizedSelectionWasExplicit,
+                selectionRevision, lastSynchronizedSelectionRevision,
+                sourceMetadata, savedDefaults);
+        if (synchronizedSelection != null
+                && !synchronizedSelection.equals(panelSelection)) {
+            exportSelectionPanel.setSelection(synchronizedSelection);
+        }
+        rememberSynchronizedChannelSelection();
+    }
+
+    static ExportSelection selectionForEntry(
+            final ExportSelection panelSelection,
+            final ExportSelection lastPanelSelection,
+            final ExportSelection controllerSelection,
+            final ExportSelection lastControllerSelection,
+            final boolean selectionIsExplicit,
+            final boolean lastSelectionWasExplicit,
+            final long selectionRevision,
+            final long lastSelectionRevision,
+            final SourceImageMetadata metadata,
+            final ReviewDefaultsPreferences.Snapshot defaults) {
+        final ExportSelection currentControllerSelection =
+                Objects.requireNonNull(controllerSelection,
+                        "controllerSelection");
+        final boolean panelChanged = panelSelection == null
+                || lastPanelSelection == null
+                || !panelSelection.equals(lastPanelSelection);
+        final boolean controllerChanged = lastControllerSelection != null
+                && (!currentControllerSelection.equals(lastControllerSelection)
+                    || selectionRevision != lastSelectionRevision);
+        final boolean newlyExplicit = selectionIsExplicit
+                && !lastSelectionWasExplicit;
+        if (controllerChanged || newlyExplicit) {
+            // An explicit ordinary ROI selection made since the last visit
+            // takes precedence over defaults and uncommitted inspector edits.
+            return currentControllerSelection;
+        }
+        if (!panelChanged && !selectionIsExplicit) {
+            // Refresh defaults only while the panel still has its prior state.
+            return Objects.requireNonNull(defaults, "defaults")
+                    .selectionFor(metadata, currentControllerSelection);
+        }
+        return panelSelection;
+    }
+
+    private ExportSelection currentPanelSelection() {
+        try {
+            return exportSelectionPanel.selection();
+        } catch (final IllegalArgumentException noSelectionYet) {
+            return null;
+        }
+    }
+
+    private void rememberSynchronizedChannelSelection() {
+        lastSynchronizedControllerSelection = controller.exportSelection();
+        lastSynchronizedPanelSelection = currentPanelSelection();
+        lastSynchronizedSelectionRevision = controller.exportSelectionRevision();
+        lastSynchronizedSelectionWasExplicit =
+                controller.exportSelectionWasExplicitlySet();
     }
 
     private void searchRequested(final ActionEvent ignored) {
@@ -285,18 +481,33 @@ final class SourceSpaceExportPanel extends JPanel {
             status("Choose one search result first", true);
             return;
         }
+        if (addRegion(region)) {
+            status("Added " + region.displayName(), false);
+        } else {
+            status(region.acronym() + " is already selected", true);
+        }
+    }
+
+    private boolean addRegion(final SelectedAtlasRegion region) {
         if (choices.stream().anyMatch(choice -> choice.region()
                 .rootRegionId() == region.rootRegionId())) {
-            status(region.acronym() + " is already selected", true);
-            return;
+            return false;
         }
         final JCheckBox descendants = new JCheckBox(
                 "Include descendants", true);
         descendants.setToolTipText(
                 "Include every verified child structure under this Allen ontology node");
+        descendants.addItemListener(event -> controller.exportOptionsChanged());
         choices.add(new RegionChoice(region, descendants));
         rebuildChoices();
-        status("Added " + region.displayName(), false);
+        return true;
+    }
+
+    private void addSavedRegions() {
+        for (final String acronym : savedDefaults.regionAcronyms()) {
+            controller.resolveExactAtlasRegion(acronym)
+                    .ifPresent(this::addRegion);
+        }
     }
 
     private void rebuildChoices() {
@@ -320,8 +531,8 @@ final class SourceSpaceExportPanel extends JPanel {
         }
         chosenRegions.revalidate();
         chosenRegions.repaint();
-        export.setEnabled(!running && !choices.isEmpty()
-                && selectedFolder != null && accepted != null);
+        controller.exportOptionsChanged();
+        setRunningState(running);
     }
 
     private void chooseFolder() {
@@ -336,20 +547,22 @@ final class SourceSpaceExportPanel extends JPanel {
             chooser.setCurrentDirectory(selectedFolder.toFile());
         }
         if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
-            selectedFolder = chooser.getSelectedFile().toPath()
-                    .toAbsolutePath().normalize();
-            final String display = selectedFolder.getFileName() == null
-                    ? selectedFolder.toString()
-                    : selectedFolder.getFileName().toString();
-            folder.setText(ellipsize(display, 20));
-            folder.setToolTipText(selectedFolder.toString());
-            rebuildChoices();
+            setDestination(chooser.getSelectedFile().toPath());
         }
     }
 
-    private void startExport() {
-        if (running || accepted == null || selectedFolder == null
-                || choices.isEmpty()) {
+    void setDestination(final Path destination) {
+        selectedFolder = Objects.requireNonNull(destination, "destination").toAbsolutePath().normalize();
+        final String display = selectedFolder.getFileName() == null
+                ? selectedFolder.toString() : selectedFolder.getFileName().toString();
+        folder.setText(ellipsize(display, 20));
+        folder.setToolTipText(selectedFolder.toString());
+        rebuildChoices();
+    }
+
+    void startExport() {
+        if (displayGeometryBlocked || running) return;
+        if (!exportReady()) {
             status("Choose regions and an output folder first", true);
             return;
         }
@@ -364,22 +577,41 @@ final class SourceSpaceExportPanel extends JPanel {
                         combined.isSelected(),
                         fullSourceMask.isSelected(),
                         maskedSourceCrop.isSelected());
+        final org.atlasalign.application.export.ExportSelection selection;
+        try {
+            selection = exportSelectionPanel.selection();
+            controller.setExportSelection(selection);
+            rememberSynchronizedChannelSelection();
+        } catch (IllegalArgumentException invalid) {
+            status(invalid.getMessage(), true);
+            return;
+        }
         final Path destination = selectedFolder;
-        running = true;
+        if (!GraphicsEnvironment.isHeadless()) {
+            final JPanel summary = new JPanel(new java.awt.GridLayout(0, 1, 0, 5));
+            summary.add(new JLabel("Regions: " + selections.stream().map(ExportRegionSelection::displayName).collect(java.util.stream.Collectors.joining(", "))));
+            summary.add(new JLabel("Channels: " + selection.channels() + " · pinned Z " + selection.slice() + " · T " + selection.frame()));
+            summary.add(new JLabel("Destination: " + destination));
+            final var plane = controller.exportPreviewPlane();
+            if (!ExportPreviewDialog.confirm(this, summary, () -> ExportPreviewDialog.atlas(controller.registrationPreview(),
+                    controller.registrationInput(), snapshot, plane, selections))) return;
+        }
+        if (!exportReady() || accepted != snapshot) return;
+        final var exportContext = controller.captureAtlasExportContext(new ReviewController.AtlasExportOptions(selections, options));
         cancelled.set(false);
-        setRunningState(true);
+        setExportRunning(true);
         worker.execute(() -> {
             try {
                 final SourceSpaceExportService.Result result = exporter.export(
                         destination, sourceName, snapshot, selections,
-                        options,
+                        options, selection,
                         cancelled::get,
                         (stage, fraction) -> SwingUtilities.invokeLater(() -> {
                             progress.setValue((int) Math.round(
                                     100 * Math.max(0, Math.min(1, fraction))));
                             status(stage, false);
                         }));
-                SwingUtilities.invokeLater(() -> exportFinished(result));
+                SwingUtilities.invokeLater(() -> exportFinished(result, exportContext));
             } catch (final RuntimeException error) {
                 SwingUtilities.invokeLater(() -> exportFailed(error));
             }
@@ -387,11 +619,11 @@ final class SourceSpaceExportPanel extends JPanel {
     }
 
     private void exportFinished(
-            final SourceSpaceExportService.Result result) {
-        running = false;
-        setRunningState(false);
+            final SourceSpaceExportService.Result result, final ReviewController.ExportContext exportContext) {
+        setExportRunning(false);
         progress.setValue(100);
         status("Exported to " + result.publishedDirectory(), false);
+        controller.recordCompletedExport(result.publishedDirectory(), exportContext);
         status.setToolTipText(result.publishedDirectory().toString());
         if (!GraphicsEnvironment.isHeadless()) {
             final String warning = result.warnings().isEmpty() ? ""
@@ -406,8 +638,7 @@ final class SourceSpaceExportPanel extends JPanel {
     }
 
     private void exportFailed(final RuntimeException error) {
-        running = false;
-        setRunningState(false);
+        setExportRunning(false);
         final boolean wasCancelled = error instanceof ExportCancelledException
                 || cancelled.get();
         status(wasCancelled
@@ -429,19 +660,29 @@ final class SourceSpaceExportPanel extends JPanel {
     }
 
     private void setRunningState(final boolean active) {
-        search.setEnabled(!active);
-        searchButton.setEnabled(!active);
-        searchResults.setEnabled(!active);
-        addSelection.setEnabled(!active);
-        chooseFolder.setEnabled(!active);
-        combined.setEnabled(!active);
-        fullSourceMask.setEnabled(!active);
-        maskedSourceCrop.setEnabled(!active);
-        setEnabledRecursively(chosenRegions, !active);
-        export.setEnabled(!active && !choices.isEmpty()
-                && selectedFolder != null && accepted != null);
+        final boolean editable = !active && !displayGeometryBlocked;
+        search.setEnabled(editable);
+        searchButton.setEnabled(editable);
+        searchResults.setEnabled(editable);
+        addSelection.setEnabled(editable);
+        chooseFolder.setEnabled(editable);
+        combined.setEnabled(editable);
+        fullSourceMask.setEnabled(editable);
+        maskedSourceCrop.setEnabled(editable);
+        useAsDefaults.setEnabled(editable);
+        resetDefaults.setEnabled(editable);
+        setEnabledRecursively(chosenRegions, editable);
+        setEnabledRecursively(exportSelectionPanel, editable);
+        export.setEnabled(exportReady());
         cancel.setEnabled(active);
-        back.setEnabled(!active);
+        back.setEnabled(editable);
+    }
+
+    private void setExportRunning(final boolean active) {
+        final boolean previous = running;
+        running = active;
+        setRunningState(active);
+        firePropertyChange("exportRunning", previous, active);
     }
 
     private static void setEnabledRecursively(

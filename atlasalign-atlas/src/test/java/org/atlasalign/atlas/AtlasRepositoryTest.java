@@ -1,6 +1,7 @@
 package org.atlasalign.atlas;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,10 @@ class AtlasRepositoryTest {
 
         assertEquals(3, atlas.ontology().size());
         assertEquals("CTX", atlas.ontology().region(8).acronym());
+        assertEquals("A1B2C3",
+                atlas.ontology().region(8).colorHexTriplet());
+        assertNull(atlas.ontology().region(38).colorHexTriplet(),
+                "the browser must not invent a color when the source omits it");
         assertEquals(
                 List.of(8, 38),
                 atlas.ontology().descendants(997).stream()
@@ -212,6 +217,7 @@ class AtlasRepositoryTest {
                         "id": 8,
                         "acronym": "CTX",
                         "name": "Cerebral cortex",
+                        "color_hex_triplet": "a1B2c3",
                         "hemisphere_id": 3,
                         "parent_structure_id": 997,
                         "children": []

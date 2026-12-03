@@ -3,6 +3,7 @@ package org.atlasalign.application;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import org.atlasalign.application.manual.StackedPieceTransform2D;
 import org.atlasalign.application.manual.ManualHemisphereWarp2D;
 import org.atlasalign.application.manual.ManualSidePlacement2D;
 import org.atlasalign.application.manual.ReviewedOutlineTransform2D;
@@ -275,7 +276,7 @@ public record AcceptedAlignmentSnapshot(
         preOutlineAtlasToPreview = Objects.requireNonNull(
                 preOutlineAtlasToPreview, "preOutlineAtlasToPreview");
         outlineWarp = Objects.requireNonNull(outlineWarp, "outlineWarp");
-        if (outlineWarp.isPresent() != outlineAnchorsConfirmed) {
+        if (outlineWarp.filter(w -> !(w instanceof StackedPieceTransform2D)).isPresent() != outlineAnchorsConfirmed) {
             throw new IllegalArgumentException(
                     "Accepted outline warp requires confirmed semantic anchors");
         }

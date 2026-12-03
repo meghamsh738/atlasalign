@@ -87,7 +87,7 @@ class SwingReviewPanelTiltDiagnosticTest {
                     java.util.stream.IntStream.range(0,
                                     structureDensity.getItemCount())
                             .mapToObj(structureDensity::getItemAt).toList());
-            assertEquals(48, gridDensity.getSelectedItem());
+            assertEquals(24, gridDensity.getSelectedItem());
             assertEquals(48, structureDensity.getSelectedItem());
             assertEquals(75, thickness.getMinimum());
             assertEquals(300, thickness.getMaximum());
@@ -110,7 +110,7 @@ class SwingReviewPanelTiltDiagnosticTest {
                     panel.canvas().comparisonMode());
             assertFalse(allButtonLabels(panel).stream()
                     .anyMatch(label -> label.contains("on boundary")));
-            assertTrue(findButton(panel, "Re-suggest crop").isVisible());
+            assertTrue(findButton(panel, "Suggest outline").isVisible());
         });
     }
 
@@ -132,7 +132,7 @@ class SwingReviewPanelTiltDiagnosticTest {
             assertTrue(direct.isSelected());
             final JPopupMenu popup = ((JButton) findButton(panel, "View ▾"))
                     .getComponentPopupMenu();
-            assertTrue(findNamed(popup, "displayTissueClipping",
+            assertTrue(findNamed(panel, "displayTissueClipping",
                     JCheckBox.class).isSelected());
             assertTrue(findNamed(popup, "displayDisplacementLines",
                     JCheckBox.class).isSelected());
@@ -298,7 +298,7 @@ class SwingReviewPanelTiltDiagnosticTest {
 
             assertEquals(ReviewSectionMode.DISJOINED,
                     controller.state().content().reviewSectionMode());
-            findButton(panel, "4 Review & Export").doClick();
+            findNamed(panel, "workflowStep5", JButton.class).doClick();
             controller.setWarningsAcknowledged(true);
             assertEquals(ReviewSectionMode.DISJOINED,
                     controller.accept().orElseThrow().reviewSectionMode());
@@ -324,7 +324,7 @@ class SwingReviewPanelTiltDiagnosticTest {
                 mode.addActionListener(action);
             }
 
-            findButton(panel, "4 Review & Export").doClick();
+            findNamed(panel, "workflowStep5", JButton.class).doClick();
 
             assertEquals(ReviewSectionMode.DISJOINED,
                     controller.state().content().reviewSectionMode());
@@ -487,9 +487,6 @@ class SwingReviewPanelTiltDiagnosticTest {
             assertFalse(containsTabbedPane(panel));
             assertFalse(allButtonLabels(panel).stream().anyMatch(text ->
                     text.contains("guided manual workflow")
-                            || text.contains("fit similarity")
-                            || text.contains("fit global affine")
-                            || text.contains("generic local warp")
                             || text.equals("t fit")
                             || text.equals("a fit")
                             || text.equals("fit both")));
@@ -504,18 +501,20 @@ class SwingReviewPanelTiltDiagnosticTest {
         SwingUtilities.invokeAndWait(() -> {
             final SwingReviewPanel panel = new SwingReviewPanel(controller);
             controller.attach(panel);
+            assertTrue(findNamed(panel, "advancedAlignmentActions", JButton.class).isVisible());
+            assertEquals(4, findNamed(panel, "advancedAlignmentActions", JButton.class).getComponentPopupMenu().getComponentCount());
             assertTrue(findNamed(panel, "persistentBack", JButton.class)
                     .isVisible());
             assertTrue(findNamed(panel, "persistentUndo", JButton.class)
                     .isVisible());
             assertTrue(findNamed(panel, "persistentRedo", JButton.class)
                     .isVisible());
-            assertTrue(findNamed(panel, "persistentReset", JButton.class)
-                    .isVisible());
-            assertTrue(findNamed(panel, "persistentAccept", JButton.class)
-                    .isVisible());
-            assertTrue(findNamed(panel, "persistentClearWarp", JButton.class)
-                    .isVisible());
+            assertFalse(findNamed(panel, "persistentReset", JButton.class)
+                    .isVisible(), "Specialist actions live in the Advanced menu");
+            assertFalse(findNamed(panel, "persistentAccept", JButton.class)
+                    .isVisible(), "Specialist actions live in the Advanced menu");
+            assertFalse(findNamed(panel, "persistentClearWarp", JButton.class)
+                    .isVisible(), "Specialist actions live in the Advanced menu");
         });
     }
 

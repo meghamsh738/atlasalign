@@ -80,6 +80,19 @@ public final class ReviewedTissueSupport {
     private record Vertex(int x, int y) {
     }
 
+    private record SupportLoopGeometry(
+            List<Point2D> polygon,
+            double signedAreaTwice,
+            double minimumX,
+            double minimumY,
+            double maximumX,
+            double maximumY) {
+
+        private double area() {
+            return Math.abs(signedAreaTwice);
+        }
+    }
+
     private final int width;
     private final int height;
     private final BinaryMask sourceMask;
@@ -189,6 +202,30 @@ public final class ReviewedTissueSupport {
         }
         return new ReviewedTissueSupport(
                 mask, polygons, controls, maskSha256(mask));
+    }
+
+    /** Retains a detailed traced outline exactly, with up to 48 editable handles. */
+    public static ReviewedTissueSupport fromTrace(final int width, final int height,
+            final List<Point2D> requested) {
+        final List<Point2D> polygon = new ArrayList<>(List.copyOf(requested));
+        if (polygon.size() > 1 && polygon.get(0).equals(polygon.get(polygon.size() - 1)))
+            polygon.remove(polygon.size() - 1);
+        if (polygon.size() < MINIMUM_CONTROLS_PER_COMPONENT || polygon.size() > 4096)
+            throw new IllegalArgumentException("A section outline needs 4–4096 points; its draft has been kept.");
+        final List<List<Point2D>> polygons = List.of(List.copyOf(polygon));
+        final BinaryMask mask = rasterize(width, height, polygons);
+        final List<Control> controls = new ArrayList<>();
+        for (int vertex : selectVertices(polygon, Math.min(MAXIMUM_CONTROLS, polygon.size()))) {
+            final Point2D point = polygon.get(vertex);
+            controls.add(new Control("manual-tissue-crop-" + (vertex + 1), 0, vertex, point, point));
+        }
+        return new ReviewedTissueSupport(mask, polygons, controls, maskSha256(mask));
+    }
+
+    /** Authored outlines and subsequent manual edits need an explicit replacement. */
+    public boolean manuallyEdited() {
+        return controls.stream().anyMatch(control -> control.moved()
+                || control.id().startsWith("manual-tissue-crop-") || control.id().startsWith("crop-insert-"));
     }
 
     /**
@@ -888,6 +925,17 @@ public final class ReviewedTissueSupport {
     private static boolean polygonsOverlap(
             final List<Point2D> first,
             final List<Point2D> second) {
+        final SupportLoopGeometry firstGeometry =
+                supportLoopGeometry(first);
+        final SupportLoopGeometry secondGeometry =
+                supportLoopGeometry(second);
+        if (!boundsOverlap(firstGeometry, secondGeometry)) {
+            return false;
+        }
+        if (pointStrictlyInside(first.get(0), second)
+                || pointStrictlyInside(second.get(0), first)) {
+            return true;
+        }
         for (int firstIndex = 0; firstIndex < first.size(); firstIndex++) {
             final Point2D firstStart = first.get(firstIndex);
             final Point2D firstEnd = first.get(
@@ -896,6 +944,10 @@ public final class ReviewedTissueSupport {
                 final Point2D secondStart = second.get(secondIndex);
                 final Point2D secondEnd = second.get(
                         (secondIndex + 1) % second.size());
+                if (!segmentBoundsOverlap(
+                        firstStart, firstEnd, secondStart, secondEnd)) {
+                    continue;
+                }
                 if (properSegmentsCross(
                         firstStart, firstEnd, secondStart, secondEnd)
                         || collinearSegmentsOverlap(
@@ -1267,9 +1319,10 @@ public final class ReviewedTissueSupport {
                 traversed += segment;
                 selected = index;
             }
-            if (selected == previous) {
-                selected = (selected + 1) % loop.size();
-            }
+            // Unevenly spaced points can share several target distances. Leave a
+            // distinct later vertex for every remaining handle.
+            final int lastAvailable = loop.size() - (count - sample);
+            selected = Math.min(Math.max(selected, previous + 1), lastAvailable);
             result.add(selected);
             previous = selected;
         }
@@ -1429,25 +1482,186 @@ public final class ReviewedTissueSupport {
          * intentionally fill those internal holes so they neither become
          * crop components nor consume the finite crop-control budget.
          */
-        final List<List<Point2D>> outerLoops = result.stream()
-                .filter(loop -> signedAreaTwice(loop) > 0)
-                .collect(java.util.stream.Collectors.toCollection(
-                        ArrayList::new));
-        final List<List<Point2D>> retained;
-        if (outerLoops.isEmpty()) {
-            retained = new ArrayList<>();
-            result.stream()
-                    .max(Comparator.comparingDouble(
-                            loop -> Math.abs(signedAreaTwice(loop))))
-                    .ifPresent(retained::add);
-        } else {
-            retained = outerLoops;
-        }
+        final List<List<Point2D>> retained = retainOutermostSupportLoops(
+                result);
         retained.sort(Comparator
                 .comparingDouble(ReviewedTissueSupport::minimumY)
                 .thenComparingDouble(ReviewedTissueSupport::minimumX)
                 .thenComparingInt(List::size));
         return List.copyOf(retained);
+    }
+
+    /**
+     * A disconnected foreground island inside a closed segmentation hole is
+     * already covered by the enclosing crop outline. Keep the enclosing loop
+     * only: even-odd rasterization would otherwise turn the island overlap
+     * into an artificial crop hole.
+     */
+    private static List<List<Point2D>> retainOutermostSupportLoops(
+            final List<List<Point2D>> loops) {
+        final List<SupportLoopGeometry> geometry = loops.stream()
+                .map(ReviewedTissueSupport::supportLoopGeometry)
+                .toList();
+        final List<Integer> candidates = new ArrayList<>();
+        for (int index = 0; index < geometry.size(); index++) {
+            if (geometry.get(index).signedAreaTwice() > 0) {
+                candidates.add(index);
+            }
+        }
+        if (candidates.isEmpty() && !geometry.isEmpty()) {
+            int largest = 0;
+            for (int index = 1; index < geometry.size(); index++) {
+                if (geometry.get(index).area()
+                        > geometry.get(largest).area()) {
+                    largest = index;
+                }
+            }
+            candidates.add(largest);
+        }
+        candidates.sort(Comparator
+                .<Integer>comparingDouble(
+                        index -> geometry.get(index).area())
+                .reversed()
+                .thenComparingInt(Integer::intValue));
+
+        /*
+         * Work from large loops down and compare only with supports already
+         * known to be outermost. If A is inside B and B is inside an accepted
+         * outer loop, A is also inside that outer loop. This avoids rescanning
+         * every nested island pair while preserving the same retained set.
+         */
+        final List<List<Point2D>> retained = new ArrayList<>();
+        final List<Integer> retainedIndices = new ArrayList<>();
+        final List<SupportLoopGeometry> retainedGeometry = new ArrayList<>();
+        for (final int candidateIndex : candidates) {
+            final SupportLoopGeometry candidate = geometry.get(candidateIndex);
+            boolean enclosed = false;
+            for (final SupportLoopGeometry container : retainedGeometry) {
+                if (container.area() <= candidate.area()
+                        || !boundsContain(container, candidate)
+                        || !rasterLoopIsNestedIn(candidate, container)) {
+                    continue;
+                }
+                enclosed = true;
+                break;
+            }
+            if (!enclosed) {
+                retainedIndices.add(candidateIndex);
+                retainedGeometry.add(candidate);
+            }
+        }
+        retainedIndices.sort(Integer::compareTo);
+        for (final int retainedIndex : retainedIndices) {
+            retained.add(geometry.get(retainedIndex).polygon());
+        }
+        return retained;
+    }
+
+    /**
+     * Distinct four-connected raster components cannot properly cross their
+     * traced outer boundaries. A representative vertex therefore decides
+     * nesting; if it is a diagonal contact, walk the contact vertices until
+     * the candidate enters or leaves the enclosing polygon.
+     */
+    private static boolean rasterLoopIsNestedIn(
+            final SupportLoopGeometry candidate,
+            final SupportLoopGeometry container) {
+        final List<Point2D> points = candidate.polygon();
+        for (final Point2D point : points) {
+            final PolygonPointLocation location = pointLocationInPolygon(
+                    point, container.polygon());
+            if (location == PolygonPointLocation.INSIDE) {
+                return true;
+            }
+            if (location == PolygonPointLocation.OUTSIDE) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static SupportLoopGeometry supportLoopGeometry(
+            final List<Point2D> polygon) {
+        double minimumX = Double.POSITIVE_INFINITY;
+        double minimumY = Double.POSITIVE_INFINITY;
+        double maximumX = Double.NEGATIVE_INFINITY;
+        double maximumY = Double.NEGATIVE_INFINITY;
+        for (final Point2D point : polygon) {
+            minimumX = Math.min(minimumX, point.x());
+            minimumY = Math.min(minimumY, point.y());
+            maximumX = Math.max(maximumX, point.x());
+            maximumY = Math.max(maximumY, point.y());
+        }
+        return new SupportLoopGeometry(
+                polygon,
+                signedAreaTwice(polygon),
+                minimumX, minimumY, maximumX, maximumY);
+    }
+
+    private static boolean boundsContain(
+            final SupportLoopGeometry outer,
+            final SupportLoopGeometry inner) {
+        return inner.minimumX() >= outer.minimumX()
+                && inner.minimumY() >= outer.minimumY()
+                && inner.maximumX() <= outer.maximumX()
+                && inner.maximumY() <= outer.maximumY();
+    }
+
+    private static boolean boundsOverlap(
+            final SupportLoopGeometry first,
+            final SupportLoopGeometry second) {
+        return first.minimumX() <= second.maximumX()
+                && second.minimumX() <= first.maximumX()
+                && first.minimumY() <= second.maximumY()
+                && second.minimumY() <= first.maximumY();
+    }
+
+    private static boolean segmentBoundsOverlap(
+            final Point2D firstStart,
+            final Point2D firstEnd,
+            final Point2D secondStart,
+            final Point2D secondEnd) {
+        return Math.min(firstStart.x(), firstEnd.x())
+                        <= Math.max(secondStart.x(), secondEnd.x())
+                && Math.min(secondStart.x(), secondEnd.x())
+                        <= Math.max(firstStart.x(), firstEnd.x())
+                && Math.min(firstStart.y(), firstEnd.y())
+                        <= Math.max(secondStart.y(), secondEnd.y())
+                && Math.min(secondStart.y(), secondEnd.y())
+                        <= Math.max(firstStart.y(), firstEnd.y());
+    }
+
+    private enum PolygonPointLocation {
+        OUTSIDE,
+        BOUNDARY,
+        INSIDE
+    }
+
+    private static PolygonPointLocation pointLocationInPolygon(
+            final Point2D point,
+            final List<Point2D> polygon) {
+        boolean inside = false;
+        for (int index = 0; index < polygon.size(); index++) {
+            final Point2D first = polygon.get(index);
+            final Point2D second = polygon.get((index + 1) % polygon.size());
+            if (pointOnSegment(point, first, second)) {
+                return PolygonPointLocation.BOUNDARY;
+            }
+            final boolean crosses = (first.y() > point.y())
+                    != (second.y() > point.y());
+            if (crosses) {
+                final double xAtPointY = first.x()
+                        + (point.y() - first.y())
+                                * (second.x() - first.x())
+                                / (second.y() - first.y());
+                if (xAtPointY > point.x()) {
+                    inside = !inside;
+                }
+            }
+        }
+        return inside
+                ? PolygonPointLocation.INSIDE
+                : PolygonPointLocation.OUTSIDE;
     }
 
     /**

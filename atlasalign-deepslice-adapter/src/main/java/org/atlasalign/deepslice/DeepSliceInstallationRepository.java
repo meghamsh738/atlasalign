@@ -7,14 +7,23 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.FileVisitResult;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.stream.Stream;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Opens an external DeepSlice runtime only after verifying its trusted
@@ -36,6 +45,9 @@ public final class DeepSliceInstallationRepository {
             .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
             .build();
 
+    private DeepSliceReleaseDescriptor parsedRelease;
+    private DeepSliceInstallationManifest parsedManifest;
+
     public VerifiedDeepSliceInstallation open(
             final Path installationDirectory,
             final DeepSliceReleaseDescriptor descriptor) {
@@ -55,14 +67,14 @@ public final class DeepSliceInstallationRepository {
         final byte[] trustedManifest =
                 readTrustedManifest(manifestPath, descriptor);
         final DeepSliceInstallationManifest manifest =
-                readManifest(trustedManifest);
+                manifestForRelease(trustedManifest, descriptor);
         requireProtocolV2(manifest.protocolVersion(), "installation manifest");
         verifyDescriptor(manifest, descriptor);
         verifyCompleteInventory(root, manifest);
-        final Path python = resolveAsset(
+        final Path python = expectedPath(
                 root,
                 manifest.asset(DeepSliceAssetRole.PYTHON_EXECUTABLE));
-        final Path worker = resolveAsset(
+        final Path worker = expectedPath(
                 root,
                 manifest.asset(DeepSliceAssetRole.WORKER_SCRIPT));
         if (!Files.isExecutable(python)) {
@@ -132,6 +144,17 @@ public final class DeepSliceInstallationRepository {
         }
     }
 
+    // The bytes are checked against the pinned digest on every visit. Only
+    // parsing that same immutable inventory can be reused across visits.
+    private synchronized DeepSliceInstallationManifest manifestForRelease(
+            final byte[] bytes, final DeepSliceReleaseDescriptor descriptor) {
+        if (!descriptor.equals(parsedRelease)) {
+            parsedManifest = readManifest(bytes);
+            parsedRelease = descriptor;
+        }
+        return parsedManifest;
+    }
+
     private static DeepSliceInstallationManifest readManifest(
             final byte[] bytes) {
         try {
@@ -172,23 +195,67 @@ public final class DeepSliceInstallationRepository {
         for (final DeepSliceFileAsset asset : manifest.assets()) {
             expected.add(expectedPath(root, asset));
         }
-        final Set<Path> actual = new HashSet<>();
-        try (Stream<Path> paths = Files.walk(root)) {
-            paths.filter(path -> !path.equals(root))
-                    .forEach(path -> inspectPath(
-                            root, path, actual));
+        final Map<Path, BasicFileAttributes> actual = new HashMap<>();
+        try {
+            Files.walkFileTree(root, new SimpleFileVisitor<>() {
+                @Override public FileVisitResult visitFile(
+                        final Path path, final BasicFileAttributes attributes) {
+                    if (!attributes.isRegularFile()) {
+                        throw new DeepSliceAdapterException(
+                                "DeepSlice installation contains an unsafe entry: " + path);
+                    }
+                    actual.put(path, attributes);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
         } catch (final IOException error) {
             throw new DeepSliceAdapterException(
                     "Could not inventory DeepSlice installation", error);
         }
         actual.remove(root.resolve(MANIFEST_FILENAME));
-        if (!actual.equals(expected)) {
+        if (!actual.keySet().equals(expected)) {
             throw new DeepSliceAdapterException(
-                    inventoryMismatch(root, expected, actual));
+                    inventoryMismatch(root, expected, actual.keySet()));
         }
         final Set<Object> fileKeys = new HashSet<>();
-        for (final DeepSliceFileAsset asset : manifest.assets()) {
-            rejectAliasedFile(resolveAsset(root, asset), fileKeys);
+        for (final var entry : actual.entrySet()) {
+            final Object id = entry.getValue().fileKey();
+            if (id != null && !fileKeys.add(id)) {
+                throw new DeepSliceAdapterException(
+                        "DeepSlice inventory aliases one physical file");
+            }
+        }
+        final List<DeepSliceFileAsset> assets = manifest.assets();
+        final int workers = Math.min(4, Math.min(assets.size(),
+                Runtime.getRuntime().availableProcessors()));
+        final List<Callable<Void>> checks = new ArrayList<>();
+        for (int first = 0; first < workers; first++) {
+            final int offset = first;
+            checks.add(() -> {
+                final byte[] buffer = new byte[64 * 1024];
+                for (int i = offset; i < assets.size(); i += workers) {
+                    final DeepSliceFileAsset asset = assets.get(i);
+                    final Path path = expectedPath(root, asset);
+                    verifyAsset(path, asset, actual.get(path), buffer);
+                }
+                return null;
+            });
+        }
+        final ExecutorService pool = Executors.newFixedThreadPool(workers);
+        try {
+            for (final Future<Void> check : pool.invokeAll(checks)) {
+                check.get();
+            }
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new DeepSliceAdapterException("DeepSlice verification interrupted", interrupted);
+        } catch (final ExecutionException failure) {
+            if (failure.getCause() instanceof DeepSliceAdapterException invalid) {
+                throw invalid;
+            }
+            throw new DeepSliceAdapterException("Could not verify DeepSlice files", failure.getCause());
+        } finally {
+            pool.shutdownNow();
         }
     }
 
@@ -249,82 +316,35 @@ public final class DeepSliceInstallationRepository {
         return escaped.toString();
     }
 
-    private static void rejectAliasedFile(
-            final Path path,
-            final Set<Object> fileKeys) {
+    private static void rejectHardLinks(final Path path) throws IOException {
         try {
-            final BasicFileAttributes attributes = Files.readAttributes(
-                    path, BasicFileAttributes.class,
-                    LinkOption.NOFOLLOW_LINKS);
-            if (attributes.fileKey() != null
-                    && !fileKeys.add(attributes.fileKey())) {
-                throw new DeepSliceAdapterException(
-                        "DeepSlice inventory aliases one physical file");
+            final Object links = Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS);
+            if (links instanceof Number number && number.longValue() != 1) {
+                throw new DeepSliceAdapterException("DeepSlice asset has unsafe hard links");
             }
-            try {
-                final Object links = Files.getAttribute(
-                        path, "unix:nlink", LinkOption.NOFOLLOW_LINKS);
-                if (links instanceof Number number
-                        && number.longValue() != 1) {
-                    throw new DeepSliceAdapterException(
-                            "DeepSlice asset has unsafe hard links");
-                }
-            } catch (final UnsupportedOperationException ignored) {
-                // File identity still detects aliases inside the inventory.
-            }
-        } catch (final IOException error) {
-            throw new DeepSliceAdapterException(
-                    "Could not verify DeepSlice file identity", error);
+        } catch (final UnsupportedOperationException ignored) {
+            // File identity still detects aliases inside the inventory.
         }
     }
 
-    private static void inspectPath(
-            final Path root,
-            final Path path,
-            final Set<Path> regularFiles) {
-        if (Files.isSymbolicLink(path)) {
+    private static void verifyAsset(
+            final Path path, final DeepSliceFileAsset asset,
+            final BasicFileAttributes attributes, final byte[] buffer) {
+        if (!sameRealPath(path)) {
             throw new DeepSliceAdapterException(
-                    "DeepSlice installation contains a symbolic link");
-        }
-        if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-            regularFiles.add(path.toAbsolutePath().normalize());
-        } else if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-            throw new DeepSliceAdapterException(
-                    "DeepSlice installation contains an unsafe entry");
-        }
-        if (!path.toAbsolutePath().normalize().startsWith(root)) {
-            throw new DeepSliceAdapterException(
-                    "DeepSlice installation entry escaped its root");
-        }
-    }
-
-    private static Path resolveAsset(
-            final Path root,
-            final DeepSliceFileAsset asset) {
-        final Path path = root.resolve(
-                asset.relativePath()).normalize();
-        if (!path.startsWith(root)
-                || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                || Files.isSymbolicLink(path)
-                || !sameRealPath(path)) {
-            throw new DeepSliceAdapterException(
-                    "DeepSlice asset is missing or unsafe: "
-                            + asset.relativePath());
+                    "DeepSlice asset is missing or unsafe: " + asset.relativePath());
         }
         try {
-            if (Files.size(path) != asset.sizeBytes()
-                    || !DeepSliceIntegrity.sha256(path).equals(
-                    asset.sha256())
-                    || asset.executable() != Files.isExecutable(path)) {
+            rejectHardLinks(path);
+            if (attributes.size() != asset.sizeBytes()
+                    || asset.executable() != Files.isExecutable(path)
+                    || !DeepSliceIntegrity.sha256(path, buffer).equals(asset.sha256())) {
                 throw new DeepSliceAdapterException(
-                        "DeepSlice asset identity mismatch: "
-                                + asset.relativePath());
+                        "DeepSlice asset identity mismatch: " + asset.relativePath());
             }
-            return path.toAbsolutePath().normalize();
         } catch (final IOException error) {
             throw new DeepSliceAdapterException(
-                    "Could not verify DeepSlice asset: "
-                            + asset.relativePath(), error);
+                    "Could not verify DeepSlice asset: " + asset.relativePath(), error);
         }
     }
 }

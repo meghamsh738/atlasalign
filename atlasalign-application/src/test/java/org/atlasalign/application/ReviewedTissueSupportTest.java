@@ -17,6 +17,24 @@ import org.junit.jupiter.api.Test;
 class ReviewedTissueSupportTest {
 
     @Test
+    void unevenlySampledTraceRetainsItsOutlineAndGetsDistinctEditableHandles() {
+        final List<Point2D> trace = new ArrayList<>();
+        for (int x = 5; x <= 54; x++) {
+            trace.add(new Point2D(x, 5));
+        }
+        trace.add(new Point2D(54, 95));
+        trace.add(new Point2D(5, 95));
+
+        final ReviewedTissueSupport support = ReviewedTissueSupport.fromTrace(100, 100, trace);
+
+        assertEquals(trace, support.polygons().get(0));
+        assertEquals(ReviewedTissueSupport.MAXIMUM_CONTROLS, support.controls().size());
+        assertEquals(support.controls().size(), support.controls().stream()
+                .map(ReviewedTissueSupport.Control::vertexIndex).distinct().count());
+        assertTrue(support.contains(new Point2D(25, 50)));
+    }
+
+    @Test
     void reviewerPolygonUsesExactVerticesAndPixelCentreMembership() {
         final List<Point2D> polygon = List.of(
                 new Point2D(10, 8),
@@ -106,6 +124,31 @@ class ReviewedTissueSupportTest {
         assertTrue(support.supportMask().foregroundCount()
                         > source.foregroundCount(),
                 "filled support must include pixels removed by segmentation holes");
+    }
+
+    @Test
+    void maskSuggestionFillsHoleEvenWhenItContainsADisconnectedIsland() {
+        final int width = 48;
+        final int height = 40;
+        final boolean[] values = new boolean[width * height];
+        fill(values, width, 4, 4, 38, 30);
+        clear(values, width, 12, 11, 22, 16);
+        fill(values, width, 18, 16, 8, 6);
+
+        final BinaryMask source = BinaryMask.fromBooleans(
+                width, height, values);
+        final ReviewedTissueSupport support =
+                ReviewedTissueSupport.fromMask(source);
+
+        assertEquals(1, support.polygons().size(),
+                "the island inside an enclosed hole is covered by its outer crop");
+        assertTrue(support.contains(new Point2D(15, 13)),
+                "the enclosed hole remains filled in the crop support");
+        assertTrue(support.contains(new Point2D(20, 18)),
+                "the detached island remains inside the same crop support");
+        assertTrue(support.supportMask().foregroundCount()
+                        > source.foregroundCount(),
+                "the crop support fills the enclosed hole without XORing it out");
     }
 
     @Test

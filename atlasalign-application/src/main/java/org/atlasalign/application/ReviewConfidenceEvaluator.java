@@ -31,21 +31,34 @@ public final class ReviewConfidenceEvaluator {
         addPlaneProvenance(state, evidence, reasons);
         addInputIdentity(state, evidence, reasons);
         addSegmentation(state, evidence);
-        final double dice =
-                state.basis().proposal().affineDice();
-        evidence.add(item(
-                ConfidenceMetric.ATLAS_TISSUE_DICE,
-                dice == 0
-                        ? ConfidenceEvidenceStatus.CAUTION
-                        : ConfidenceEvidenceStatus.INFORMATIONAL,
-                OptionalDouble.of(dice),
-                "Dice coefficient",
-                dice == 0
-                        ? "Observed tissue and the atlas proposal have zero Dice overlap."
-                        : "Raw observed-tissue overlap; no calibrated threshold makes this evidence of accuracy."));
-        if (dice == 0) {
-            reasons.add(
-                    "The current atlas proposal has zero observed-tissue overlap.");
+        if (state.basis().proposal().objectiveMode()
+                == RegistrationObjectiveMode.MANUAL_REGION_PLACEMENT) {
+            evidence.add(ConfidenceEvidence.unavailable(
+                    ConfidenceMetric.ATLAS_TISSUE_DICE,
+                    "No tissue segmentation or atlas-to-tissue fit was computed for manual region placement."));
+        } else {
+            final double dice = state.basis().proposal().affineDice();
+            evidence.add(item(
+                    ConfidenceMetric.ATLAS_TISSUE_DICE,
+                    dice == 0
+                            ? ConfidenceEvidenceStatus.CAUTION
+                            : ConfidenceEvidenceStatus.INFORMATIONAL,
+                    OptionalDouble.of(dice),
+                    "Dice coefficient",
+                    dice == 0
+                            ? "Observed tissue and the atlas proposal have zero Dice overlap."
+                            : switch (state.basis().proposal().objectiveMode()) {
+                                case HALF_SECTION_ATLAS_MATCH ->
+                                        "Overlap with the tissue outline at the atlas matching scale. Review anatomy separately.";
+                                case PROVISIONAL_HALF_OUTLINE ->
+                                        "Geometric overlap with the recovered half outline at the supplied atlas level.";
+                                default ->
+                                        "Raw observed-tissue overlap; no calibrated threshold makes this evidence of accuracy.";
+                            }));
+            if (dice == 0) {
+                reasons.add(
+                        "The current atlas proposal has zero observed-tissue overlap.");
+            }
         }
         evidence.add(ConfidenceEvidence.unavailable(
                 ConfidenceMetric.BOUNDARY_DISTANCE,
@@ -215,11 +228,16 @@ public final class ReviewConfidenceEvaluator {
                         : required
                         ? orientationConfirmed
                         ? "Atlas orientation is confirmed, but the observed anatomical hemisphere remains unsure."
+                        : state.basis().proposal().geometry().geometry()
+                                == SectionGeometry.MANUAL_UNCLASSIFIED
+                        ? "Section shape and laterality were not classified for manual region placement."
                         : "Non-full or sparse bilateral tissue still has unconfirmed anatomical orientation."
                         : "Full-section geometry does not require a hemisphere choice for acceptance."));
         if (status == ConfidenceEvidenceStatus.CAUTION) {
-            reasons.add(
-                    orientationConfirmed
+            reasons.add(state.basis().proposal().geometry().geometry()
+                    == SectionGeometry.MANUAL_UNCLASSIFIED
+                    ? "Review atlas orientation and laterality before accepting manual region placement."
+                    : orientationConfirmed
                             ? "Confirm the observed anatomical hemisphere before accepting this half, partial, or damaged section."
                             : "Confirm atlas left/right orientation before accepting this non-full or sparse bilateral section.");
         }
@@ -231,11 +249,23 @@ public final class ReviewConfidenceEvaluator {
             final List<String> reasons) {
         final SectionGeometry geometry = state.basis().proposal().geometry()
                 .geometry();
+        final boolean uncertainHalf = state.basis().segmentation()
+                .map(TissueSegmentationResult::halfAtlasGeometryWasUncertain).orElse(false);
+        final boolean provisionalHalf = state.basis().proposal().objectiveMode()
+                == RegistrationObjectiveMode.PROVISIONAL_HALF_OUTLINE;
         final boolean damaged =
                 geometry == SectionGeometry.PARTIAL_OR_DAMAGED;
         final boolean bilateralReview =
                 geometry == SectionGeometry.BILATERAL_REVIEW_REQUIRED;
-        final boolean caution = damaged || bilateralReview;
+        final boolean manualUnclassified =
+                geometry == SectionGeometry.MANUAL_UNCLASSIFIED;
+        if (manualUnclassified) {
+            evidence.add(ConfidenceEvidence.unavailable(
+                    ConfidenceMetric.TISSUE_DAMAGE,
+                    "Tissue segmentation and damage classification were not run for manual region placement."));
+            return;
+        }
+        final boolean caution = damaged || bilateralReview || uncertainHalf;
         evidence.add(item(
                 ConfidenceMetric.TISSUE_DAMAGE,
                 caution
@@ -243,14 +273,22 @@ public final class ReviewConfidenceEvaluator {
                         : ConfidenceEvidenceStatus.INFORMATIONAL,
                 OptionalDouble.empty(),
                 "",
-                damaged
+                provisionalHalf
+                        ? "The primary stain shape was uncertain. The recovered outline suggests one image half."
+                        : uncertainHalf
+                        ? "The section outline was uncertain before the half-section atlas match."
+                        : damaged
                         ? "Tissue geometry is partial or damaged; overlap is not directly comparable with full sections."
                         : bilateralReview
                         ? "Bilateral tissue has sparse or ambiguous mask support and requires explicit review."
                         : "No partial-or-damaged geometry flag is active."));
         if (caution) {
             reasons.add(
-                    damaged
+                    provisionalHalf
+                            ? "Check the supplied atlas level, placement, and any tears or missing tissue."
+                            : uncertainHalf
+                            ? "Inspect the draft for tears or missing tissue."
+                            : damaged
                             ? "Partial or damaged tissue limits comparison with the complete atlas section."
                             : "Sparse bilateral mask support requires explicit orientation confirmation and caution.");
         }
@@ -466,6 +504,10 @@ public final class ReviewConfidenceEvaluator {
             final List<String> reasons) {
         final InitialPlaneProposal proposal = state.basis()
                 .initialPlaneProposal().orElse(null);
+        if (proposal != null && proposal.source() == InitialPlaneSource.HALF_SECTION_ATLAS_MATCH) {
+            reasons.add("The coronal level and placement are a half-section draft based on image features.");
+            return ConfidenceEvidenceCategory.AUTOMATIC_LIMITED;
+        }
         if (proposal == null || proposal.source()
                 != InitialPlaneSource.LOCAL_DEEPSLICE) {
             return state.content().workflowMode()

@@ -1,0 +1,20 @@
+{
+  "schema": "confocal-iba1-nuclear-supported-v1",
+  "reference_channel": 1,
+  "iba1_channel": 2,
+  "spacing_zyx_um": [
+    0.9994,
+    0.18037517106549364,
+    0.18037517106549364
+  ],
+  "nuclear_smoothing_zyx_um": [
+    0.7,
+    0.54,
+    0.54
+  ],
+  "min_nuclear_volume_um3": 12.0,
+  "split_prominence_um": 0.8,
+  "nuclear_threshold_adu": 7937.72802734375,
+  "iba1_count_threshold_adu": 5037.625,
+  "iba1_strong_threshold_adu": 7979.0
+}

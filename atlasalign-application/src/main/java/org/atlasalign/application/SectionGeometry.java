@@ -8,5 +8,7 @@ public enum SectionGeometry {
     BILATERAL_REVIEW_REQUIRED,
     IMAGE_LEFT_HALF,
     IMAGE_RIGHT_HALF,
-    PARTIAL_OR_DAMAGED
+    PARTIAL_OR_DAMAGED,
+    /** No tissue segmentation or section-shape classification was run. */
+    MANUAL_UNCLASSIFIED
 }

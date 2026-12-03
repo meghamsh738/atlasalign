@@ -68,7 +68,8 @@ final class AtlasOntologyLoader {
                 requireText(node, "name"),
                 declaredParent,
                 requirePositiveInt(node, "hemisphere_id"),
-                childIds));
+                childIds,
+                optionalColorHexTriplet(node)));
         for (final JsonNode child : childrenNode) {
             flatten(child, id, regions);
         }
@@ -103,5 +104,19 @@ final class AtlasOntologyLoader {
                     "Ontology field " + field + " must be non-blank text");
         }
         return value.asText();
+    }
+
+    /** Reads only the official color field from the verified structure graph. */
+    private static String optionalColorHexTriplet(final JsonNode node) {
+        final JsonNode value = node.get("color_hex_triplet");
+        if (value == null || value.isNull()) {
+            return null;
+        }
+        if (!value.isTextual()
+                || !value.asText().trim().matches("[0-9a-fA-F]{6}")) {
+            throw new AtlasCacheException(
+                    "Ontology field color_hex_triplet must be six hexadecimal digits");
+        }
+        return value.asText().trim();
     }
 }

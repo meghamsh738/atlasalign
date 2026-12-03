@@ -16,19 +16,25 @@ public final class WholeSlideBatchWindow {
             final BatchProjectSession project,
             final BatchLaunchSettings settings,
             final CommandService commands) {
+        return open(project, settings, commands, false);
+    }
+
+    public static JFrame open(final BatchProjectSession project, final BatchLaunchSettings settings,
+            final CommandService commands, final boolean findSections) {
         final JFrame frame = new JFrame(
                 "AtlasAlign Lite — batch / whole-slide review");
         frame.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
-        frame.setContentPane(new WholeSlideBatchPanel(
-                project, settings, commands));
+        final var panel = new WholeSlideBatchPanel(project, settings, commands);
+        frame.setContentPane(panel);
         frame.pack();
         final var usable = GraphicsEnvironment.getLocalGraphicsEnvironment()
                 .getMaximumWindowBounds();
         frame.setMinimumSize(new Dimension(Math.min(720, usable.width),
-                Math.min(480, usable.height)));
+                Math.min(640, usable.height)));
         frame.setSize(Math.min(960, usable.width), Math.min(680, usable.height));
         frame.setLocationByPlatform(true);
         frame.setVisible(true);
+        if (findSections) panel.runSuggestions();
         return frame;
     }
 }

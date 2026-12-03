@@ -26,11 +26,13 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.SwingUtilities;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JRadioButton;
 import javax.swing.JScrollPane;
@@ -39,6 +41,7 @@ import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.event.PopupMenuEvent;
 import javax.swing.event.PopupMenuListener;
+import org.atlasalign.application.manual.BoundaryFitMatch;
 import org.atlasalign.application.AlignmentReviewBasis;
 import org.atlasalign.application.AlignmentReviewContent;
 import org.atlasalign.application.AlignmentReviewSession;
@@ -68,6 +71,7 @@ import org.atlasalign.application.manual.BoundaryFitDraft;
 import org.atlasalign.application.manual.BoundaryFitModel;
 import org.atlasalign.application.manual.BoundaryFitPreviewKind;
 import org.atlasalign.application.manual.BoundaryWarpSolver;
+import org.atlasalign.application.manual.BoundaryWarpRequest;
 import org.atlasalign.application.manual.BoundaryAuthoritativeTransform2D;
 import org.atlasalign.application.manual.MonotoneBoundary2D;
 import org.atlasalign.atlas.AtlasCoronalPlane;
@@ -81,6 +85,666 @@ import org.atlasalign.io.imagej.ImagePlusSourceImage;
 import org.junit.jupiter.api.Test;
 
 class ReviewControllerTest {
+
+    /** Keeps lifecycle fixtures feasible without asking them to fit unrelated detector geometry. */
+    private static void requestSmallCurrentBorderCorrection(final ReviewController controller) {
+        controller.resetBoundaryWarpRequestedMoves();
+        final var request = controller.boundaryWarpState().draft().orElseThrow();
+        final var selected = request.matches().get(request.matches().size() / 2);
+        final Point2D current = request.baselineFor(selected.id()).targetPoint();
+        controller.moveBoundaryWarpMatch(
+                selected.id(),
+                ReviewController.BoundaryFitEndpoint.TISSUE,
+                new Point2D(current.x() + 0.1, current.y()));
+    }
+
+    @Test
+    void freshImageRightHalfAutoFitsFromGeometryWhileLateralityStaysUnsure() {
+        final AlignmentReviewBasis basis = imageRightHalfBasis();
+        final AlignmentReviewSession session =
+                AlignmentReviewSession.forNewReview(basis);
+        final ReviewController controller = new ReviewController(
+                session, ReviewPluginFixtures.preview(),
+                ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(
+                        basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run);
+        try {
+            controller.attach(new CapturingView());
+
+            assertTrue(controller.setupFitStatus().startsWith(
+                    "Auto-fit complete"), controller.setupFitStatus());
+            assertEquals(1, session.state().contentRevision());
+            assertEquals(SectionGeometry.IMAGE_RIGHT_HALF,
+                    basis.proposal().geometry().geometry());
+            assertEquals(ObservedAnatomicalHemisphere.UNSURE,
+                    session.state().content().observedHemisphere());
+            assertEquals(AtlasOrientation
+                            .CONFIRMED_ATLAS_LEFT_TO_IMAGE_LEFT,
+                    session.state().content().orientation());
+            assertEquals(org.atlasalign.application.SetupPlacementMode.AUTOMATIC,
+                    session.state().content().setupPlacementMode());
+        } finally {
+            controller.close();
+        }
+    }
+
+    @Test
+    void borderOpensForSuggestedHalfWithoutAnatomicalConfirmation()
+            throws Exception {
+        final AlignmentReviewBasis basis = imageRightHalfBasis();
+        final AlignmentReviewSession session =
+                AlignmentReviewSession.forNewReview(basis);
+        final ReviewController controller = new ReviewController(
+                session, ReviewPluginFixtures.preview(),
+                ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(
+                        basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run);
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                final SwingReviewPanel panel = new SwingReviewPanel(controller);
+                controller.attach(panel);
+                assertEquals(ObservedAnatomicalHemisphere.UNSURE,
+                        session.state().content().observedHemisphere());
+                final JLabel suggestion = findNamed(panel,
+                        "halfFitSideSuggestion", JLabel.class);
+                assertTrue(suggestion.getText().contains(
+                        "Suggested fit side: Atlas right"),
+                        suggestion.getText());
+                assertTrue(suggestion.getText().contains(
+                        "anatomical laterality remains unsure"),
+                        suggestion.getText());
+
+                findNamed(panel, "persistentNext", JButton.class).doClick();
+
+                assertTrue(findNamed(panel, "workflowStep2", JButton.class)
+                        .isSelected());
+                assertTrue(findNamed(panel, "suggestBoundaryWarpPairs",
+                        JButton.class).isEnabled());
+                assertEquals(ObservedAnatomicalHemisphere.UNSURE,
+                        session.state().content().observedHemisphere());
+            });
+        } finally {
+            controller.close();
+        }
+    }
+
+    @Test
+    void freshAtlasMatchedHalfRetriesOneNearestAutomaticTargetAndStagesForReview() {
+        final AlignmentReviewBasis basis = automaticAtlasMatchedHalfBasis();
+        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
+        final AtomicInteger strictCalls = new AtomicInteger();
+        final AtomicInteger originalIncludedCount = new AtomicInteger();
+        final AtomicReference<String> releasedId = new AtomicReference<>();
+        final BoundaryWarpSolver delegateSolver = new BoundaryWarpSolver();
+        final ReviewController.StrictBorderSolve solver =
+                (request, cancelled, mode) -> {
+                    if (strictCalls.getAndIncrement() == 0) {
+                        final BoundaryFitMatch nearest = nearestIncludedAutoTarget(request);
+                        releasedId.set(nearest.id());
+                        originalIncludedCount.set((int) request.matches().stream()
+                                .filter(BoundaryFitMatch::included).count());
+                        throw determinantFold(request, nearest.id());
+                    }
+                    return delegateSolver.solveStrict(request, cancelled, mode);
+                };
+        final ReviewController controller = new ReviewController(
+                session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run, Runnable::run, () -> { }, solver);
+        controller.attach(new CapturingView());
+
+        try {
+            controller.enterManualRefinement();
+            final AlignmentReviewContent beforeApply = session.state().content();
+            final long beforeApplyRevision = session.state().contentRevision();
+            controller.previewBoundaryWarpOnEntry(
+                    ManualHemisphereWarp2D.AtlasSide.LEFT, 24, false);
+
+            final BoundaryWarpViewState state = controller.boundaryWarpState();
+            final BoundaryWarpRequest draft = state.draft().orElseThrow();
+            final String id = releasedId.get();
+            assertEquals(2, strictCalls.get(), "only the original solve and one retry should run");
+            assertFalse(draft.matches().stream().filter(match -> match.id().equals(id))
+                    .findFirst().orElseThrow().included());
+            assertEquals(originalIncludedCount.get() - 1, draft.matches().stream()
+                    .filter(BoundaryFitMatch::included).count(),
+                    "exactly one generated target should be released by the retry");
+            assertEquals(draft.matches(), state.candidate().orElseThrow().request().matches());
+            assertTrue(state.completePreview(), state.message().orElse(""));
+            assertTrue(state.message().orElse("").contains(id), state.message().orElse(""));
+            assertTrue(state.message().orElse("").contains("Review this point"), state.message().orElse(""));
+            assertTrue(controller.canApplyBoundaryWarp(), "the successful retry should be staged for explicit review and Apply");
+            assertEquals(beforeApplyRevision, session.state().contentRevision(), "previewing must not install the warp");
+            assertEquals(beforeApply, session.state().content(), "previewing must preserve the manually entered review state");
+            assertTrue(session.state().content().hemisphereWarp().isEmpty());
+
+            controller.applyBoundaryWarp();
+            assertEquals(beforeApplyRevision + 1, session.state().contentRevision());
+            assertTrue(session.state().content().hemisphereWarp().isPresent());
+            controller.undo();
+            assertEquals(beforeApply, session.state().content());
+            assertEquals(beforeApplyRevision + 2, session.state().contentRevision());
+            assertTrue(session.state().content().hemisphereWarp().isEmpty());
+        } finally {
+            controller.close();
+        }
+    }
+
+    @Test
+    void failedFreshHalfRetryKeepsOriginalDraftAndDoesNotRetryAgainOnManualPreview() {
+        final AlignmentReviewBasis basis = automaticAtlasMatchedHalfBasis();
+        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
+        final AtomicInteger strictCalls = new AtomicInteger();
+        final AtomicReference<String> targetId = new AtomicReference<>();
+        final ReviewController.StrictBorderSolve solver =
+                (request, cancelled, mode) -> {
+                    strictCalls.incrementAndGet();
+                    final BoundaryFitMatch nearest = nearestIncludedAutoTarget(request);
+                    targetId.compareAndSet(null, nearest.id());
+                    throw determinantFold(request, nearest.id());
+                };
+        final ReviewController controller = new ReviewController(
+                session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run, Runnable::run, () -> { }, solver);
+        controller.attach(new CapturingView());
+
+        try {
+            controller.previewBoundaryWarpOnEntry(
+                    ManualHemisphereWarp2D.AtlasSide.LEFT, 24, false);
+
+            final BoundaryWarpViewState failed = controller.boundaryWarpState();
+            final BoundaryWarpRequest original = failed.draft().orElseThrow();
+            final String releasedId = targetId.get();
+            assertEquals(2, strictCalls.get(), "the failing automatic preview gets one retry only");
+            assertTrue(original.matches().stream().filter(match -> match.id().equals(releasedId))
+                    .findFirst().orElseThrow().included(), "a failed retry restores the original target set");
+            assertTrue(failed.candidate().isEmpty());
+            assertTrue(failed.message().orElse("").contains("No second target was released"));
+            assertEquals(0, session.state().contentRevision());
+
+            controller.calculateBoundaryWarpPreview();
+
+            assertEquals(3, strictCalls.get(), "a later manual preview must not repeat the automatic retry");
+            assertEquals(original, controller.boundaryWarpState().draft().orElseThrow());
+            assertTrue(controller.boundaryWarpState().candidate().isEmpty());
+            assertTrue(session.state().content().hemisphereWarp().isEmpty());
+        } finally {
+            controller.close();
+        }
+    }
+
+    private static BoundaryFitMatch nearestIncludedAutoTarget(
+            final BoundaryWarpRequest request) {
+        return request.matches().stream()
+                .filter(BoundaryFitMatch::included)
+                .filter(match -> match.origin()
+                        == org.atlasalign.application.manual.BoundaryFitMatchOrigin.AUTO_SUGGESTED)
+                .findFirst().orElseThrow();
+    }
+
+    private static ManualWarpException determinantFold(
+            final BoundaryWarpRequest request, final String matchId) {
+        return new ManualWarpException(ManualWarpFailureKind.FOLD_RISK,
+                "The requested border contains a fold.", "Synthetic determinant fold",
+                ManualWarpSafetyReport.measured(ManualWarpSafetyGate.DETERMINANT,
+                        -0.01, 1e-13, request.targetSide(),
+                        request.baselineFor(matchId).targetPoint(), "Synthetic fold"));
+    }
+
+    private static AlignmentReviewBasis automaticAtlasMatchedHalfBasis() {
+        final AlignmentReviewBasis base = ReviewPluginFixtures
+                .segmentedScaledAtlasBasis(SectionGeometry.IMAGE_LEFT_HALF);
+        final var original = base.proposal();
+        final var proposal = new org.atlasalign.application.BaselineRegistrationProposal(
+                original.coronalLevel(), original.geometry(), original.similarity(),
+                original.affine(), org.atlasalign.application.RegistrationObjectiveMode
+                        .HALF_SECTION_ATLAS_MATCH,
+                original.similarityDice(), original.affineDice());
+        return new AlignmentReviewBasis(proposal,
+                Optional.of(org.atlasalign.application.InitialPlaneProposal
+                        .halfSectionAtlasMatch(proposal.coronalLevel())),
+                base.segmentation(), base.sourceSnapshot(), base.atlas(),
+                base.syntheticPixelPolicy(), base.inferencePreparationProvenance(),
+                base.previewDimensions());
+    }
+
+    private static AlignmentReviewBasis imageRightHalfBasis() {
+        final int width = 100;
+        final int height = 80;
+        final boolean[] pixels = new boolean[width * height];
+        for (int y = 10; y < 70; y++) {
+            for (int x = 40; x < 98; x++) {
+                pixels[y * width + x] = true;
+            }
+        }
+        return ReviewPluginFixtures.scaledAtlasBasisWithMask(
+                SectionGeometry.IMAGE_RIGHT_HALF,
+                BinaryMask.fromBooleans(width, height, pixels));
+    }
+
+    @Test
+    void selectedInteriorDotsReachAllTargetsAsOneUndoableEdit() {
+        var session = new AlignmentReviewSession(ReviewPluginFixtures.segmentedScaledAtlasBasis());
+        var controller = interiorConstraintTestController(session);
+        var before = session.state();
+        var warp = before.content().hemisphereWarp().orElseThrow();
+        var selected = warp.manualControls(ManualHemisphereWarp2D.AtlasSide.LEFT).stream()
+                .sorted(java.util.Comparator.comparingDouble(c -> Math.hypot(c.targetPoint().x() - 22, c.targetPoint().y() - 23)))
+                .limit(2).toList();
+        var targets = new java.util.LinkedHashMap<String, Point2D>();
+        selected.forEach(c -> targets.put(c.id(), new Point2D(c.targetPoint().x() + 0.5, c.targetPoint().y() + 0.25)));
+        controller.moveManualWarpControls(targets);
+        assertEquals(before.contentRevision() + 1, session.state().contentRevision(), controller.takeManualWarpStatusMessage().orElse(""));
+        var after = session.state().content().hemisphereWarp().orElseThrow();
+        selected.forEach(c -> {
+            assertTrue(after.anchored(c.id()));
+            assertPoint(targets.get(c.id()), after.apply(c.atlasSide(), c.sourcePoint()));
+        });
+        warp.manualControls(ManualHemisphereWarp2D.AtlasSide.RIGHT).forEach(c ->
+                assertPoint(warp.apply(c.atlasSide(), c.sourcePoint()), after.apply(c.atlasSide(), c.sourcePoint())));
+        controller.undo(); assertEquals(before.content(), session.state().content());
+        var malformedTargets = new java.util.HashMap<>(targets);
+        malformedTargets.put(selected.get(0).id(), new Point2D(1, 1));
+        var forged = new org.atlasalign.application.ReviewEdit.MoveManualWarpControlsAndInstall(
+                malformedTargets, org.atlasalign.application.ManualWarpPrecondition.capture(session.state()), after);
+        assertThrows(IllegalArgumentException.class, () -> session.apply(forged));
+        assertEquals(before.content(), session.state().content(), "a field for different targets cannot be installed");
+        controller.setManualWarpControlPinned(selected.get(1).id(), true);
+        var pinnedBefore = session.state();
+        assertTrue(pinnedBefore.content().hemisphereWarp().orElseThrow().anchored(selected.get(1).id()));
+        var forgedUnselectedPin = new org.atlasalign.application.ReviewEdit.MoveManualWarpControlsAndInstall(
+                java.util.Map.of(selected.get(0).id(), targets.get(selected.get(0).id())),
+                org.atlasalign.application.ManualWarpPrecondition.capture(pinnedBefore), after);
+        assertThrows(IllegalArgumentException.class, () -> session.apply(forgedUnselectedPin));
+        assertEquals(pinnedBefore, session.state(), "an unselected authored pin cannot move with a group");
+        controller.undo();
+        var unchanged = session.state();
+        assertThrows(IllegalArgumentException.class, () -> controller.moveManualWarpControls(java.util.Map.of("missing", new Point2D(10, 10))));
+        assertEquals(unchanged, session.state());
+        controller.close();
+    }
+
+    @Test
+    void explicitSamePositionIsManualAndResetClearsOnlyTargetMetadata() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        controller.editBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        final var selected = controller.boundaryWarpState().draft().orElseThrow().matches().get(1);
+        controller.completeBoundaryWarpMatch(selected.id(), selected.tissuePreviewPoint());
+        assertEquals(java.util.Set.of(selected.id()), controller.boundaryWarpState().primary().manuallyEditedTargetIds());
+        controller.setBoundaryWarpMatchIncluded(selected.id(), false);
+        assertEquals(java.util.Set.of(selected.id()), controller.boundaryWarpState().primary().manuallyEditedTargetIds());
+        controller.resetBoundaryWarpRequestedMoves();
+        assertTrue(controller.boundaryWarpState().primary().manuallyEditedTargetIds().isEmpty());
+        assertFalse(controller.boundaryWarpState().draft().orElseThrow().matches().get(1).included());
+        assertEquals(0, session.state().contentRevision());
+        controller.close();
+    }
+
+    @Test
+    void stopAfterCompletionNeverDiscardsBorderAndDiscardRequiresAnIdleWorker() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var worker = new QueuedExecutor();
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, worker, Runnable::run, () -> {});
+        controller.attach(new CapturingView());
+        controller.editBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        worker.run(0);
+        final var completed = controller.boundaryWarpState();
+        final var applied = session.state();
+        controller.stopBoundaryWarpCalculation();
+        assertEquals(completed, controller.boundaryWarpState(), "A delayed Stop click cannot become Discard");
+        controller.snapAndWarpToTissueBorder(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        assertTrue(controller.boundaryWarpState().loading());
+        assertThrows(IllegalStateException.class, controller::discardBoundaryWarpDraft);
+        controller.stopBoundaryWarpCalculation();
+        final var stopped = controller.boundaryWarpState();
+        assertEquals(completed.primary(), stopped.primary());
+        controller.stopBoundaryWarpCalculation();
+        worker.run(1);
+        assertEquals(stopped, controller.boundaryWarpState(), "Late completion cannot install after Stop");
+        assertEquals(applied, session.state());
+        controller.discardBoundaryWarpDraft();
+        assertFalse(controller.boundaryWarpState().active());
+        assertEquals(applied, session.state(), "Discard affects a transient draft, not applied alignment/Undo");
+        controller.close();
+    }
+
+    @Test
+    void automaticBorderCancellationAndStaleResultsPreserveWork() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var worker = new QueuedExecutor();
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, worker, Runnable::run, () -> {});
+        controller.attach(new CapturingView());
+        controller.editBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        worker.run(0);
+        final var selected = controller.boundaryWarpState().draft().orElseThrow().matches().get(1);
+        controller.completeBoundaryWarpMatch(selected.id(), selected.tissuePreviewPoint());
+        final var before = controller.boundaryWarpState();
+        final var installed = session.state();
+        controller.snapAndWarpToTissueBorder(ManualHemisphereWarp2D.AtlasSide.LEFT, 24, false);
+        assertTrue(controller.boundaryWarpState().loading());
+        controller.activateBoundaryWarpSide(ManualHemisphereWarp2D.AtlasSide.RIGHT);
+        assertTrue(controller.boundaryWarpState().loading());
+        assertEquals(before.primary(), controller.boundaryWarpState().primary());
+        controller.cancelBoundaryWarp();
+        worker.run(1);
+        assertEquals(before.primary(), controller.boundaryWarpState().primary());
+        assertEquals(before.secondary(), controller.boundaryWarpState().secondary());
+        assertEquals(installed, session.state());
+        controller.snapAndWarpToTissueBorder(ManualHemisphereWarp2D.AtlasSide.LEFT, 24, false);
+        controller.setCoronalLevel(241);
+        final var changed = session.state();
+        worker.run(2);
+        assertEquals(changed, session.state());
+        assertEquals(before.primary(), controller.archivedBoundaryWarpDraft().primary());
+        assertFalse(controller.boundaryWarpState().loading());
+        controller.close();
+    }
+
+    @Test
+    void automaticBorderRejectsMissingSideWithoutChangingDraftOrAlignment() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var worker = new QueuedExecutor();
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, worker, Runnable::run, () -> {});
+        controller.attach(new CapturingView());
+        controller.editBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        worker.run(0);
+        final var selected = controller.boundaryWarpState().draft().orElseThrow().matches().get(1);
+        controller.completeBoundaryWarpMatch(selected.id(), selected.tissuePreviewPoint());
+        final var before = controller.boundaryWarpState();
+        final var installed = session.state();
+        assertThrows(NullPointerException.class,
+                () -> controller.snapAndWarpToTissueBorder(null, 8, false));
+        assertEquals(before.primary(), controller.boundaryWarpState().primary());
+        assertEquals(before.secondary(), controller.boundaryWarpState().secondary());
+        assertEquals(installed, session.state());
+        assertFalse(controller.boundaryWarpState().loading());
+        controller.close();
+    }
+
+    @Test
+    void automaticBorderAppliesBothSidesInOneUndoStep() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        final var before = session.state().content();
+        controller.editBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        final var manual = controller.boundaryWarpState().draft().orElseThrow().matches().get(2);
+        controller.completeBoundaryWarpMatch(manual.id(), manual.tissuePreviewPoint());
+        controller.snapAndWarpToTissueBorder(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        assertEquals(1, session.state().contentRevision(), controller.boundaryWarpState().message().orElse(""));
+        final var applied = session.state().content();
+        assertTrue(controller.boundaryWarpState().primary().manuallyEditedTargetIds().contains(manual.id()));
+        assertEquals(manual.tissuePreviewPoint(), controller.boundaryWarpState().draft().orElseThrow().matches().stream()
+                .filter(match -> match.id().equals(manual.id())).findFirst().orElseThrow().tissuePreviewPoint());
+        assertEquals(2, applied.hemisphereWarp().orElseThrow().controls().stream().map(ManualWarpControl::atlasSide).distinct().count());
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.LEFT)
+                .orElseThrow().contains("applied atomically"));
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.RIGHT)
+                .orElseThrow().contains("applied atomically"));
+        controller.undo();
+        assertEquals(before, session.state().content());
+        controller.redo();
+        assertEquals(applied, session.state().content());
+        controller.close();
+    }
+
+    @Test
+    void automaticRefinementPreservesInstalledWarpManualTargetAndExclusion() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        controller.snapAndWarpToTissueBorder(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        assertEquals(1, session.state().contentRevision(), controller.boundaryWarpState().message().orElse(""));
+        final var before = session.state().content();
+        final var draft = controller.boundaryWarpState().draft().orElseThrow();
+        final var selected = draft.matches().get(2);
+        final var manualTarget = new Point2D(selected.tissuePreviewPoint().x() + .2, selected.tissuePreviewPoint().y());
+        controller.completeBoundaryWarpMatch(selected.id(), manualTarget);
+        final var excludedId = draft.matches().get(5).id();
+        controller.setBoundaryWarpMatchIncluded(excludedId, false);
+        final var requested = controller.boundaryWarpState().draft().orElseThrow();
+        final var opposite = before.hemisphereWarp().orElseThrow().controls().stream()
+                .filter(c -> c.atlasSide() == ManualHemisphereWarp2D.AtlasSide.RIGHT).toList();
+        controller.snapAndWarpToTissueBorder(ManualHemisphereWarp2D.AtlasSide.LEFT, 24, false);
+        assertEquals(2, session.state().contentRevision(), controller.boundaryWarpState().message().orElse(""));
+        final var applied = session.state().content();
+        final var retained = controller.boundaryWarpState().draft().orElseThrow();
+        assertEquals(requested.matches().stream().map(BoundaryFitMatch::id).toList(),
+                retained.matches().stream().map(BoundaryFitMatch::id).toList());
+        for (var match : retained.matches()) {
+            assertEquals(requested.baselineFor(match.id()).sourcePoint(), retained.baselineFor(match.id()).sourcePoint());
+            assertEquals(requested.baselineFor(match.id()).controlId(), retained.baselineFor(match.id()).controlId());
+            final var installedControl = applied.hemisphereWarp().orElseThrow().controls().stream()
+                    .filter(c -> c.id().equals(requested.baselineFor(match.id()).controlId())).findFirst().orElseThrow();
+            assertEquals(requested.baselineFor(match.id()).sourcePoint(), installedControl.sourcePoint());
+            assertEquals(org.atlasalign.application.manual.BoundaryWarpSolver.GROUP_ID, installedControl.groupId());
+            assertEquals(org.atlasalign.application.manual.ManualWarpControlOrigin.ATLAS_TISSUE_BOUNDARY_PAIR, installedControl.origin());
+            if (match.included()) {
+                assertEquals(match.tissuePreviewPoint().x(), installedControl.targetPoint().x(), 1e-8);
+                assertEquals(match.tissuePreviewPoint().y(), installedControl.targetPoint().y(), 1e-8);
+            }
+        }
+        assertEquals(manualTarget, retained.matches().stream().filter(m -> m.id().equals(selected.id())).findFirst().orElseThrow().tissuePreviewPoint());
+        assertFalse(retained.matches().stream().filter(m -> m.id().equals(excludedId)).findFirst().orElseThrow().included());
+        assertTrue(controller.boundaryWarpState().primary().manuallyEditedTargetIds().contains(selected.id()));
+        assertEquals(opposite, applied.hemisphereWarp().orElseThrow().controls().stream()
+                .filter(c -> c.atlasSide() == ManualHemisphereWarp2D.AtlasSide.RIGHT).toList());
+        controller.undo();
+        assertEquals(before, session.state().content());
+        controller.redo();
+        assertEquals(applied, session.state().content());
+        controller.close();
+    }
+
+    @Test
+    void manualBorderStartsAtCurrentPositionsAndAutomaticTargetsStayOptional() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        final var before = session.state();
+        controller.editBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        final var manual = controller.boundaryWarpState().draft().orElseThrow();
+        for (final var side : controller.boundaryWarpState().drafts()) {
+            for (final var match : side.matches()) {
+                assertEquals(side.baselineFor(match.id()).targetPoint(), match.tissuePreviewPoint());
+                assertEquals(org.atlasalign.application.manual.BoundaryFitMatchOrigin.CURRENT_BORDER, match.origin());
+            }
+        }
+        assertEquals(before, session.state());
+        assertTrue(controller.boundaryWarpState().candidate().isEmpty());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        assertTrue(controller.boundaryWarpState().draft().orElseThrow().matches().stream()
+                .anyMatch(match -> match.origin() != org.atlasalign.application.manual.BoundaryFitMatchOrigin.CURRENT_BORDER));
+        controller.resetBoundaryWarpRequestedMoves();
+        assertEquals(manual.matches(), controller.boundaryWarpState().draft().orElseThrow().matches());
+        assertEquals(before, session.state());
+        controller.close();
+    }
+
+    @Test
+    void failedTargetSuggestionPreservesManualPointEdits() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var worker = new QueuedExecutor();
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, worker, Runnable::run, () -> {});
+        controller.attach(new CapturingView());
+        controller.editBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8, false);
+        worker.run(0);
+        final var match = controller.boundaryWarpState().draft().orElseThrow().matches().get(0);
+        controller.moveBoundaryWarpMatch(match.id(), ReviewController.BoundaryFitEndpoint.TISSUE,
+                new Point2D(match.tissuePreviewPoint().x() + 1, match.tissuePreviewPoint().y()));
+        final var prior = controller.boundaryWarpState();
+        final var installed = session.state();
+        // Force request construction to fail inside the asynchronous worker.
+        controller.startBoundaryWarp(null, 8, false);
+        assertTrue(controller.boundaryWarpState().loading());
+        assertEquals(prior.primary(), controller.boundaryWarpState().primary());
+        assertEquals(prior.secondary(), controller.boundaryWarpState().secondary());
+        worker.run(1);
+        final var restored = controller.boundaryWarpState();
+        assertFalse(restored.loading());
+        assertEquals(prior.primary(), restored.primary());
+        assertEquals(prior.secondary(), restored.secondary());
+        assertTrue(restored.message().isPresent());
+        assertEquals(installed, session.state());
+        controller.close();
+    }
+
+    @Test
+    void batchBorderExclusionIsAtomicAndStaleDraftIsPreserved() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8);
+        final var draft = controller.boundaryWarpState().draft().orElseThrow();
+        final var ids = draft.matches().stream().limit(2).map(match -> match.id()).collect(java.util.stream.Collectors.toSet());
+        final var before = session.state();
+        controller.setBoundaryWarpMatchesIncluded(ids, false);
+        assertEquals(1, controller.boundaryWarpState().pendingEditCount());
+        assertTrue(controller.boundaryWarpState().draft().orElseThrow().matches().stream().filter(match -> ids.contains(match.id())).noneMatch(match -> match.included()));
+        assertEquals(before, session.state());
+        final var excluded = controller.boundaryWarpState();
+        assertThrows(IllegalArgumentException.class, () -> controller.removeBoundaryWarpMatches(java.util.Set.of(ids.iterator().next(), "unknown")));
+        assertEquals(excluded, controller.boundaryWarpState());
+        controller.setBoundaryWarpMatchesIncluded(ids, true);
+        controller.setCoronalLevel(241);
+        assertEquals(8, controller.archivedBoundaryWarpDraft().draft().orElseThrow().matches().size());
+        assertTrue(controller.boundaryWarpState().draft().isEmpty());
+        assertTrue(controller.boundaryWarpState().candidate().isEmpty());
+        controller.close();
+    }
+
+    @Test
+    void resettingRequestedMovesPreservesAppliedGeometryAndArchivesTargets() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8);
+        requestSmallCurrentBorderCorrection(controller);
+        controller.calculateBoundaryWarpPreview();
+        controller.applyBoundaryWarp();
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8);
+        final var before = session.state();
+        final var prior = controller.boundaryWarpState();
+        controller.resetBoundaryWarpRequestedMoves();
+        assertEquals(before, session.state());
+        assertEquals(prior, controller.archivedBoundaryWarpDraft());
+        assertTrue(controller.boundaryWarpState().candidate().isEmpty());
+        final var reset = controller.boundaryWarpState().draft().orElseThrow();
+        for (var match : reset.matches()) assertEquals(reset.baselineFor(match.id()).targetPoint(), match.tissuePreviewPoint());
+        controller.calculateBoundaryWarpPreview();
+        assertEquals(1.0, controller.boundaryWarpState().candidate().orElseThrow().safeStepFraction());
+        assertEquals(before, session.state());
+        controller.close();
+    }
+
+    @Test
+    void borderPreviewPathsAreExactlyThePathsInstalledByApply() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var view = new CapturingView();
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(view);
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8);
+        requestSmallCurrentBorderCorrection(controller);
+        final String draftRenderIdentity = ReviewCanvas.boundaryWarpRenderIdentity(controller.boundaryWarpState());
+        controller.calculateBoundaryWarpPreview();
+        assertNotEquals(draftRenderIdentity, ReviewCanvas.boundaryWarpRenderIdentity(controller.boundaryWarpState()));
+        final var candidate = controller.boundaryWarpState().candidate().orElseThrow();
+        final var model = new ReviewViewModel(ReviewPluginFixtures.preview(), session.state(), session.confidence(),
+                Optional.of(ReviewPluginFixtures.plane(240)), false, Optional.empty(), false,
+                Optional.empty(), Optional.empty(), false, false, false, false, false);
+        final var raw = List.of(new Point2D(10, 10), new Point2D(100, 200));
+        final var preview = ReviewCanvas.boundaryCandidateSegments(model,
+                List.of(new ReviewCanvas.LineSegment(raw.get(0), raw.get(1))), candidate);
+        assertFalse(preview.isEmpty());
+        controller.applyBoundaryWarp();
+        final var installed = session.state().mapAtlasPathToPreview(ManualHemisphereWarp2D.AtlasSide.LEFT, raw, false);
+        final var expected = new java.util.ArrayList<ReviewCanvas.LineSegment>();
+        for (int i = 1; i < installed.size(); i++) {
+            if (!installed.get(i - 1).equals(installed.get(i))) {
+                expected.add(new ReviewCanvas.LineSegment(installed.get(i - 1), installed.get(i)));
+            }
+        }
+        assertEquals(expected, preview, "preview and Apply must use the same mesh-edge splits and coordinates");
+        controller.close();
+    }
+
+    @Test
+    void appliedBorderSurvivesPlaneChangeRebuildAndBottomExclusions() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 8);
+        requestSmallCurrentBorderCorrection(controller);
+        controller.calculateBoundaryWarpPreview();
+        assertTrue(controller.boundaryWarpState().candidate().isPresent(), controller.boundaryWarpState().message().orElse(""));
+        controller.applyBoundaryWarp();
+        controller.setCoronalLevel(241);
+        final var installed = session.state();
+        assertTrue(controller.boundaryWarpState().draft().isEmpty());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 24);
+        controller.resetBoundaryWarpRequestedMoves();
+        final var rebuilt = controller.boundaryWarpState().draft().orElseThrow();
+        assertEquals(8, rebuilt.matches().size(), "rebuilding keeps the installed control topology");
+        final var bottom = rebuilt.matches().stream()
+                .sorted(java.util.Comparator.comparingDouble((org.atlasalign.application.manual.BoundaryFitMatch m) -> m.atlasPreviewPoint().y()).reversed())
+                .limit(2).map(m -> m.id()).collect(java.util.stream.Collectors.toSet());
+        controller.setBoundaryWarpMatchesIncluded(bottom, false);
+        controller.calculateBoundaryWarpPreview();
+        assertEquals(installed, session.state(), "calculation and exclusions cannot revise installed geometry");
+        assertTrue(controller.boundaryWarpState().candidate().isPresent(), controller.boundaryWarpState().message().orElse(""));
+        assertEquals(8, controller.boundaryWarpState().candidate().orElseThrow().replacementControls().size());
+        controller.close();
+    }
+
+    @Test
+    void pausedBorderWorkerCannotPublishAfterLeavingStage() {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var worker = new QueuedExecutor();
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()), Runnable::run, worker, Runnable::run, () -> {});
+        controller.attach(new CapturingView());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT);
+        worker.run(0);
+        final var draft = controller.boundaryWarpState().draft();
+        controller.calculateBoundaryWarpPreview();
+        controller.pauseBoundaryWarpCalculation();
+        worker.run(1);
+        assertEquals(draft, controller.boundaryWarpState().draft());
+        assertFalse(controller.boundaryWarpState().loading());
+        assertTrue(controller.boundaryWarpState().candidate().isEmpty());
+        assertEquals(0, session.state().contentRevision());
+        controller.close();
+    }
 
     @Test
     void boundaryWarpSafetyFailureNamesGateThresholdSideAndLocation() {
@@ -97,7 +761,7 @@ class ReviewControllerTest {
         assertTrue(message.contains("threshold 3.000"));
         assertTrue(message.contains("atlas-left"));
         assertTrue(message.contains("preview (120.3, 44.8)"));
-        assertTrue(message.contains("Requested dots kept"));
+        assertTrue(message.contains("requested dots kept"));
     }
 
     static {
@@ -1021,6 +1685,296 @@ class ReviewControllerTest {
     }
 
     @Test
+    void interiorCalculationCancellationKeepsGeometryAndCannotClearANewerRequest() {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var worker = new QueuedExecutor();
+        final var controller = new ReviewController(session,
+                ReviewPluginFixtures.segmentedPreview(), new CatalogPlaneSource(false, false),
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, worker, Runnable::run, () -> { });
+        controller.attach(new CapturingView());
+        final var initial = session.state();
+        assertTrue(controller.startLocalWarpWithDefaultGridIfNeeded());
+        assertTrue(controller.manualWarpCalculationRunning());
+        assertTrue(controller.cancelManualWarpCalculation());
+        assertFalse(controller.manualWarpCalculationRunning());
+        assertFalse(controller.cancelManualWarpCalculation());
+        assertEquals(initial, session.state());
+        assertTrue(controller.takeManualWarpStatusMessage().orElseThrow().contains("cancelled"));
+
+        assertTrue(controller.startLocalWarpWithDefaultGridIfNeeded());
+        worker.run(0);
+        assertTrue(controller.manualWarpCalculationRunning(), "an old callback cannot clear a newer request");
+        assertEquals(initial, session.state());
+        worker.run(1);
+        assertFalse(controller.manualWarpCalculationRunning());
+        final var installed = session.state();
+        final var dot = installed.content().hemisphereWarp().orElseThrow().controls().get(8);
+        controller.moveManualWarpControlAndRefit(dot.id(),
+                new Point2D(dot.targetPoint().x() + 0.5, dot.targetPoint().y() + 0.3));
+        assertTrue(controller.manualWarpCalculationRunning());
+        assertTrue(controller.cancelManualWarpCalculation());
+        worker.run(2);
+        assertEquals(installed, session.state(), "cancelled drag must not create an Undo revision");
+        assertFalse(controller.manualWarpCalculationRunning());
+        controller.moveManualWarpControlAndRefit(dot.id(),
+                new Point2D(dot.targetPoint().x() + 0.5, dot.targetPoint().y() + 0.3));
+        assertTrue(controller.manualWarpCalculationRunning());
+        controller.setCoronalLevel(session.state().content().coronalLevel()
+                .zeroBasedAnteriorPosteriorIndex() + 1);
+        final var changedPlane = session.state();
+        assertFalse(controller.manualWarpCalculationRunning(), "a changed input invalidates the busy request");
+        worker.run(3);
+        assertEquals(changedPlane, session.state(), "a stale result cannot reinstall the old plane or geometry");
+        controller.close();
+    }
+
+    @Test
+    void interiorSideAtUsesAnatomicalSideAcrossModesAndReflection() {
+        for (var orientation : List.of(AtlasOrientation.CONFIRMED_ATLAS_LEFT_TO_IMAGE_LEFT,
+                AtlasOrientation.CONFIRMED_ATLAS_LEFT_TO_IMAGE_RIGHT)) {
+            for (var mode : ReviewSectionMode.values()) {
+                final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+                final var session = new AlignmentReviewSession(basis);
+                final var controller = new ReviewController(session,
+                        ReviewPluginFixtures.segmentedPreview(), new CatalogPlaneSource(false, false),
+                        () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                        Runnable::run, Runnable::run);
+                controller.attach(new CapturingView());
+                controller.setOrientation(orientation);
+                controller.setReviewSectionMode(mode);
+                if (mode == ReviewSectionMode.HALF)
+                    controller.setObservedHemisphere(ObservedAnatomicalHemisphere.LEFT);
+                assertTrue(controller.startLocalWarpWithDefaultGridIfNeeded());
+                final var warp = session.state().content().hemisphereWarp().orElseThrow();
+                for (var side : ManualHemisphereWarp2D.AtlasSide.values()) {
+                    final var dots = warp.manualControls(side);
+                    if (!dots.isEmpty()) assertEquals(side,
+                            controller.interiorSideAt(dots.get(0).targetPoint()), orientation + " / " + mode);
+                }
+                assertThrows(IllegalArgumentException.class,
+                        () -> controller.interiorSideAt(new Point2D(-10, -10)));
+                final var seam = warp.imageMidline().dorsal();
+                assertThrows(IllegalArgumentException.class, () -> controller.interiorSideAt(seam));
+                controller.close();
+            }
+        }
+    }
+
+    @Test
+    void interiorDragAnchorsExactlyWhileUntouchedGridHandlesFollowTheField() {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = interiorConstraintTestController(session);
+        final var before = session.state().content().hemisphereWarp().orElseThrow();
+        final var left = before.manualControls(ManualHemisphereWarp2D.AtlasSide.LEFT);
+        assertTrue(
+                before.controls().stream().noneMatch(control -> before.anchored(control.id())),
+                "new grid handles inspect the field and must not freeze it");
+        final var moving =
+                left.stream()
+                        .min(
+                                java.util.Comparator.comparingDouble(
+                                        control ->
+                                                Math.hypot(
+                                                        control.targetPoint().x() - 22,
+                                                        control.targetPoint().y() - 23)))
+                        .orElseThrow();
+        final Point2D requested =
+                new Point2D(moving.targetPoint().x() + 1.25, moving.targetPoint().y() - 0.5);
+        final long revision = session.state().contentRevision();
+
+        controller.moveManualWarpControlAndRefit(moving.id(), requested);
+
+        final var moved = session.state().content().hemisphereWarp().orElseThrow();
+        assertEquals(revision + 1, session.state().contentRevision(), controller.takeManualWarpStatusMessage().orElse(""));
+        assertTrue(moved.anchored(moving.id()));
+        assertPoint(requested, moved.apply(moving.atlasSide(), moving.sourcePoint()));
+        boolean untouchedHandleMoved = false;
+        for (final var original : before.controls()) {
+            final var current =
+                    moved.controls().stream()
+                            .filter(control -> control.id().equals(original.id()))
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals(
+                    original.sourcePoint(),
+                    current.sourcePoint(),
+                    "moving a handle cannot change its original atlas coordinate");
+            assertPoint(
+                    moved.apply(current.atlasSide(), current.sourcePoint()), current.targetPoint());
+            if (!current.id().equals(moving.id())) {
+                assertFalse(moved.anchored(current.id()), "an untouched handle stays free");
+                if (current.atlasSide() == moving.atlasSide()
+                        && Math.hypot(
+                                        current.targetPoint().x() - original.targetPoint().x(),
+                                        current.targetPoint().y() - original.targetPoint().y())
+                                > 1e-5) {
+                    untouchedHandleMoved = true;
+                }
+            }
+        }
+        assertTrue(
+                untouchedHandleMoved, "nearby untouched handles must move with the edited field");
+        final var second =
+                moved.manualControls(moving.atlasSide()).stream()
+                        .filter(control -> !control.id().equals(moving.id()))
+                        .min(
+                                java.util.Comparator.comparingDouble(
+                                        control ->
+                                                Math.hypot(
+                                                        control.targetPoint().x() - requested.x(),
+                                                        control.targetPoint().y() - requested.y())))
+                        .orElseThrow();
+        final Point2D secondRequested =
+                new Point2D(second.targetPoint().x() + 0.3, second.targetPoint().y() - 0.2);
+
+        controller.moveManualWarpControlAndRefit(second.id(), secondRequested);
+
+        final var adjustedAgain = session.state().content().hemisphereWarp().orElseThrow();
+        assertEquals(revision + 2, session.state().contentRevision());
+        assertTrue(adjustedAgain.anchored(second.id()));
+        assertPoint(secondRequested, adjustedAgain.apply(second.atlasSide(), second.sourcePoint()));
+        assertPoint(requested, adjustedAgain.apply(moving.atlasSide(), moving.sourcePoint()));
+        controller.close();
+    }
+
+    @Test
+    void interiorPinAndReleaseChangeOnlyConstraintsAndAreReversible() {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = interiorConstraintTestController(session);
+        final var initial = session.state().content().hemisphereWarp().orElseThrow();
+        final var control = initial.manualControls(ManualHemisphereWarp2D.AtlasSide.LEFT).get(8);
+        controller.moveManualWarpControlAndRefit(
+                control.id(),
+                new Point2D(control.targetPoint().x() + 0.6, control.targetPoint().y() - 0.3));
+        final var before = session.state().content();
+        final var beforeWarp = before.hemisphereWarp().orElseThrow();
+        final var free =
+                beforeWarp.manualControls(ManualHemisphereWarp2D.AtlasSide.LEFT).stream()
+                        .filter(value -> !beforeWarp.anchored(value.id()))
+                        .findFirst()
+                        .orElseThrow();
+        final long revision = session.state().contentRevision();
+        final int auditEntries = session.auditTrail().size();
+
+        controller.setManualWarpControlPinned(free.id(), true);
+
+        final var pinned = session.state().content();
+        assertTrue(pinned.hemisphereWarp().orElseThrow().anchored(free.id()));
+        assertEquals(revision + 1, session.state().contentRevision());
+        assertInteriorGeometryEquals(beforeWarp, pinned.hemisphereWarp().orElseThrow());
+        controller.setManualWarpControlPinned(free.id(), true);
+        assertEquals(
+                revision + 1,
+                session.state().contentRevision(),
+                "pinning an already pinned point is a no-op");
+
+        controller.setManualWarpControlPinned(free.id(), false);
+
+        final var released = session.state().content();
+        assertFalse(released.hemisphereWarp().orElseThrow().anchored(free.id()));
+        assertEquals(revision + 2, session.state().contentRevision());
+        assertEquals(auditEntries + 2, session.auditTrail().size());
+        assertInteriorGeometryEquals(beforeWarp, released.hemisphereWarp().orElseThrow());
+        controller.undo();
+        assertEquals(pinned, session.state().content());
+        controller.undo();
+        assertEquals(before, session.state().content());
+        controller.redo();
+        assertEquals(pinned, session.state().content());
+        controller.redo();
+        assertEquals(released, session.state().content());
+        controller.close();
+    }
+
+    @Test
+    void conflictingInteriorAnchorRequestPreservesFieldHistoryAndFreeHandle() {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var view = new CapturingView();
+        final var controller =
+                new ReviewController(
+                        session,
+                        ReviewPluginFixtures.segmentedPreview(),
+                        new CatalogPlaneSource(false, false),
+                        () ->
+                                new ReviewAcceptanceVerification(
+                                        basis.sourceSnapshot(), basis.atlas()),
+                        Runnable::run,
+                        Runnable::run);
+        controller.attach(view);
+        assertTrue(controller.startLocalWarpWithDefaultGridIfNeeded());
+        final var initial = session.state().content().hemisphereWarp().orElseThrow();
+        final var left = initial.manualControls(ManualHemisphereWarp2D.AtlasSide.LEFT);
+        final var first = left.get(8);
+        controller.moveManualWarpControlAndRefit(
+                first.id(),
+                new Point2D(first.targetPoint().x() + 0.6, first.targetPoint().y() - 0.3));
+        final var before = session.state().content();
+        final var installed = before.hemisphereWarp().orElseThrow();
+        assertTrue(installed.anchored(first.id()));
+        final var conflicting = left.get(9);
+        assertFalse(installed.anchored(conflicting.id()));
+        final long revision = session.state().contentRevision();
+        final int auditEntries = session.auditTrail().size();
+
+        controller.moveManualWarpControlAndRefit(
+                conflicting.id(), installed.apply(first.atlasSide(), first.sourcePoint()));
+
+        assertEquals(
+                before,
+                session.state().content(),
+                "two separate exact landmarks cannot collapse onto one location");
+        assertEquals(revision, session.state().contentRevision());
+        assertEquals(auditEntries, session.auditTrail().size());
+        assertFalse(
+                session.state().content().hemisphereWarp().orElseThrow().anchored(conflicting.id()),
+                "a rejected request must not pin the untouched handle");
+        assertTrue(view.lastError.contains("Manual warp not applied"), view.lastError);
+        controller.close();
+    }
+
+    private static ReviewController interiorConstraintTestController(
+            final AlignmentReviewSession session) {
+        final var basis = session.state().basis();
+        final var controller =
+                new ReviewController(
+                        session,
+                        ReviewPluginFixtures.segmentedPreview(),
+                        new CatalogPlaneSource(false, false),
+                        () ->
+                                new ReviewAcceptanceVerification(
+                                        basis.sourceSnapshot(), basis.atlas()),
+                        Runnable::run,
+                        Runnable::run);
+        controller.attach(new CapturingView());
+        assertTrue(controller.startLocalWarpWithDefaultGridIfNeeded());
+        return controller;
+    }
+
+    private static void assertInteriorGeometryEquals(
+            final ManualHemisphereWarp2D expected, final ManualHemisphereWarp2D actual) {
+        final var before = expected.snapshot().sides();
+        final var after = actual.snapshot().sides();
+        assertEquals(before.size(), after.size());
+        for (int side = 0; side < before.size(); side++) {
+            assertEquals(before.get(side).atlasSide(), after.get(side).atlasSide());
+            assertEquals(before.get(side).triangles(), after.get(side).triangles());
+            assertEquals(before.get(side).vertices().size(), after.get(side).vertices().size());
+            for (int vertex = 0; vertex < before.get(side).vertices().size(); vertex++) {
+                final var original = before.get(side).vertices().get(vertex);
+                final var current = after.get(side).vertices().get(vertex);
+                assertEquals(original.source(), current.source());
+                assertEquals(original.displacementX(), current.displacementX(), 1e-10);
+                assertEquals(original.displacementY(), current.displacementY(), 1e-10);
+            }
+        }
+    }
+
+    @Test
     void defaultBilateralGridAndStructureGroupsReplaceWithoutDuplicates() {
         final AlignmentReviewBasis basis =
                 ReviewPluginFixtures.segmentedScaledAtlasBasis();
@@ -1064,11 +2018,14 @@ class ReviewControllerTest {
                         ManualHemisphereWarp2D.AtlasSide.LEFT).size());
         assertTrue(session.state().content().activeLandmarks().isEmpty());
 
-        controller.replaceInteriorGridControlsForSupportedSides(12);
-        assertEquals(12, controls(session,
+        final var beforeDensityReduction = session.state().content();
+        assertThrows(IllegalArgumentException.class, () -> controller.replaceInteriorGridControlsForSupportedSides(12));
+        assertEquals(beforeDensityReduction, session.state().content(), "Legacy structure pins are preserved");
+        controller.replaceInteriorGridControlsForSupportedSides(24);
+        assertEquals(24, controls(session,
                 ManualHemisphereWarp2D.AtlasSide.LEFT,
                 ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size());
-        assertEquals(12, controls(session,
+        assertEquals(24, controls(session,
                 ManualHemisphereWarp2D.AtlasSide.RIGHT,
                 ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size());
         assertEquals(6, controls(session,
@@ -1217,6 +2174,7 @@ class ReviewControllerTest {
             panel.canvas().setSize(820, 600);
             controller.attach(panel);
             assertTrue(controller.startLocalWarpWithDefaultGridIfNeeded());
+            findNamed(panel, "workflowStep3", JButton.class).doClick();
             final ReviewCanvas canvas = panel.canvas();
             canvas.setInteractionTool(ReviewCanvas.InteractionTool.POINTS);
             canvas.setActiveHemisphereSide(
@@ -1380,88 +2338,34 @@ class ReviewControllerTest {
     }
 
     @Test
-    void directControlMoveRefitsOneSideInOneRevision() {
-        final AlignmentReviewBasis basis =
-                ReviewPluginFixtures.scaledAtlasBasis();
-        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
-        final ReviewController controller = new ReviewController(
-                session, ReviewPluginFixtures.preview(),
-                new CatalogPlaneSource(false, false),
-                () -> new ReviewAcceptanceVerification(
-                        basis.sourceSnapshot(), basis.atlas()),
-                Runnable::run, Runnable::run);
-        final CapturingView view = new CapturingView();
-        controller.attach(view);
-        applyConfirmedOutline(controller, basis);
-        controller.selectAtlasRegionExactAcronym("DG");
-        setAndApplyStructure(controller,
-                4, ManualHemisphereWarp2D.AtlasSide.LEFT);
-        setAndApplyStructure(controller,
-                4, ManualHemisphereWarp2D.AtlasSide.RIGHT);
-        assertEquals(4, session.state().content().hemisphereWarp()
-                .orElseThrow().manualControls(
-                        ManualHemisphereWarp2D.AtlasSide.RIGHT).size(),
-                view.lastError);
-        final var before = session.state().content().hemisphereWarp()
-                .orElseThrow().controls();
-        final var moved = before.stream().filter(control ->
-                control.atlasSide()
-                        == ManualHemisphereWarp2D.AtlasSide.LEFT)
-                .findFirst().orElseThrow();
-        final long beforeRevision = session.state().contentRevision();
-        final Point2D oppositeBefore = session.state().content()
-                .hemisphereWarp().orElseThrow().manualControls(
-                        ManualHemisphereWarp2D.AtlasSide.RIGHT).get(0)
-                .sourcePoint();
-        final Point2D midlineBefore = session.state().content().outlineWarp()
-                .orElseThrow().hemisphereMidline().dorsal();
-
-        controller.moveManualWarpControlAndRefit(
-                moved.id(), new Point2D(
-                        moved.targetPoint().x() + 1,
-                        moved.targetPoint().y() + 1));
-
-        assertEquals(beforeRevision + 1,
-                session.state().contentRevision());
-        final var warp = session.state().content().hemisphereWarp()
-                .orElseThrow();
-        final String warpHash = warp.diagnostics().contentSha256();
-        assertEquals(4, warp.manualControls(
-                ManualHemisphereWarp2D.AtlasSide.LEFT).size());
-        assertEquals(4, warp.manualControls(
-                ManualHemisphereWarp2D.AtlasSide.RIGHT).size());
-        assertEquals(oppositeBefore, warp.apply(
-                        ManualHemisphereWarp2D.AtlasSide.RIGHT,
-                        oppositeBefore),
-                "moving atlas-left controls must not deform atlas-right anatomy");
-        assertEquals(midlineBefore, warp.apply(midlineBefore),
-                "the confirmed anatomical midline must remain fixed");
-        assertEquals(ReviewOperation.MOVE_MANUAL_WARP_CONTROL_AND_INSTALL,
-                session.auditTrail().get(session.auditTrail().size() - 1)
-                        .operation());
-        assertTrue(session.state().content().landmarks().isEmpty());
-        final var second = session.state().content().hemisphereWarp()
-                .orElseThrow().manualControls(
-                        ManualHemisphereWarp2D.AtlasSide.LEFT).get(1);
-        controller.moveManualWarpControlAndRefit(
-                second.id(), new Point2D(
-                        second.targetPoint().x() + 0.5,
-                        second.targetPoint().y() - 0.5));
-        final String secondWarpHash = session.state().content()
-                .hemisphereWarp().orElseThrow().diagnostics()
-                .contentSha256();
-        assertFalse(warpHash.equals(secondWarpHash));
-        assertEquals(beforeRevision + 2,
-                session.state().contentRevision(),
-                "each completed endpoint gesture creates one revision");
-        controller.undo();
-        assertEquals(warpHash, session.state().content().hemisphereWarp()
-                .orElseThrow().diagnostics().contentSha256(),
-                "undo must restore the exact preceding deformation");
-        controller.redo();
-        assertEquals(secondWarpHash, session.state().content().hemisphereWarp()
-                .orElseThrow().diagnostics().contentSha256(),
-                "redo must restore the exact audited deformation");
+    void directControlMoveRefitsEitherSideInOneRevision() {
+        final var session = new AlignmentReviewSession(ReviewPluginFixtures.segmentedScaledAtlasBasis());
+        final var controller = interiorConstraintTestController(session);
+        for (var side : ManualHemisphereWarp2D.AtlasSide.values()) {
+            final var before = session.state().content().hemisphereWarp().orElseThrow();
+            final var moving = before.manualControls(side).stream()
+                    .min(java.util.Comparator.comparingDouble(c -> Math.hypot(c.targetPoint().x()
+                            - (side == ManualHemisphereWarp2D.AtlasSide.LEFT ? 22 : 69), c.targetPoint().y() - 23)))
+                    .orElseThrow();
+            final var target = new Point2D(moving.targetPoint().x() + 0.4, moving.targetPoint().y() - 0.3);
+            final long revision = session.state().contentRevision();
+            controller.moveManualWarpControlAndRefit(moving.id(), target);
+            assertEquals(revision + 1, session.state().contentRevision(), controller.takeManualWarpStatusMessage().orElse(""));
+            final var moved = session.state().content().hemisphereWarp().orElseThrow();
+            assertPoint(target, moved.apply(side, moving.sourcePoint()));
+            final var opposite = side == ManualHemisphereWarp2D.AtlasSide.LEFT
+                    ? ManualHemisphereWarp2D.AtlasSide.RIGHT : ManualHemisphereWarp2D.AtlasSide.LEFT;
+            for (var dot : before.manualControls(opposite))
+                assertPoint(before.apply(opposite, dot.sourcePoint()), moved.apply(opposite, dot.sourcePoint()));
+            for (int y = 0; y < 64; y++) {
+                final var point = new Point2D(45.5, y);
+                assertPoint(before.apply(point), moved.apply(point));
+            }
+            controller.undo();
+            assertEquals(before, session.state().content().hemisphereWarp().orElseThrow());
+            controller.redo();
+            assertEquals(moved, session.state().content().hemisphereWarp().orElseThrow());
+        }
     }
 
     @Test
@@ -1610,7 +2514,7 @@ class ReviewControllerTest {
     }
 
     @Test
-    void unsafeReleaseClampsToLastAuditedStateInOneRevision() {
+    void unsafeReleaseRetainsInstalledStateWithoutARevision() {
         final AlignmentReviewBasis basis =
                 ReviewPluginFixtures.scaledAtlasBasis();
         final AlignmentReviewSession session = new AlignmentReviewSession(basis);
@@ -1629,26 +2533,29 @@ class ReviewControllerTest {
                 .orElseThrow().manualControls(
                         ManualHemisphereWarp2D.AtlasSide.LEFT).get(0);
         final long revision = session.state().contentRevision();
+        final AlignmentReviewContent before = session.state().content();
         final Point2D unsafe = new Point2D(99, 79);
 
         controller.moveManualWarpControlAndRefit(prior.id(), unsafe);
 
-        assertEquals(revision + 1, session.state().contentRevision());
+        assertEquals(revision, session.state().contentRevision());
+        assertEquals(
+                before,
+                session.state().content(),
+                "an infeasible exact move must not install a partial revision");
         final var installedWarp = session.state().content().hemisphereWarp()
                 .orElseThrow();
         final Point2D installed = installedWarp.controls().stream()
                 .filter(control -> control.id().equals(prior.id()))
                 .findFirst().orElseThrow().targetPoint();
         assertNotEquals(unsafe, installed);
-        assertNotEquals(prior.targetPoint(), installed);
+        assertEquals(prior.targetPoint(), installed);
         assertTrue(installedWarp.diagnostics()
                 .minimumJacobianDeterminant() >= 0.20);
         assertTrue(installedWarp.diagnostics().minimumSingularValue() >= 0.30);
         assertTrue(installedWarp.diagnostics().maximumSingularValue() <= 3.0);
         assertTrue(installedWarp.diagnostics().maximumAnisotropy() <= 3.0);
-        assertTrue(installedWarp.diagnostics().solveMillis() < 1500,
-                "unsafe clamp exceeded the bounded release target: "
-                        + installedWarp.diagnostics().solveMillis() + " ms");
+        controller.close();
     }
 
     @Test
@@ -1943,16 +2850,39 @@ class ReviewControllerTest {
         controller.setObservedHemisphere(
                 ObservedAnatomicalHemisphere.LEFT);
 
-        controller.translate(75, 0);
+        controller.translate(60, 0);
         assertTrue(controller.startLocalWarpWithDefaultGridIfNeeded());
 
-        assertEquals(24, controls(session,
+        assertEquals(16, controls(session,
                 ManualHemisphereWarp2D.AtlasSide.LEFT,
-                ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size());
+                ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size(),
+                "a narrow supported Half side uses the actual lower-density fallback");
         assertTrue(controls(session,
                 ManualHemisphereWarp2D.AtlasSide.RIGHT,
                 ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).isEmpty(),
                 "an atlas side wholly beyond the placed tissue footprint must not receive dots");
+    }
+
+    @Test
+    void unsupportedRequiredHalfInteriorPreservesTheEntirePlacement() {
+        final AlignmentReviewBasis basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
+        final ReviewController controller = new ReviewController(
+                session, ReviewPluginFixtures.segmentedPreview(),
+                new CatalogPlaneSource(false, false),
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        controller.setReviewSectionMode(ReviewSectionMode.HALF);
+        controller.setObservedHemisphere(ObservedAnatomicalHemisphere.LEFT);
+        controller.translate(75, 0);
+        final var before = session.state();
+
+        final var failure = assertThrows(IllegalArgumentException.class,
+                controller::startLocalWarpWithDefaultGridIfNeeded);
+
+        assertTrue(failure.getMessage().contains("cannot support four dots"));
+        assertEquals(before, session.state());
     }
 
     @Test
@@ -2566,7 +3496,7 @@ class ReviewControllerTest {
     }
 
     @Test
-    void leavingSetupDiscardsOnlyTheUnfinishedCropTrace() throws Exception {
+    void leavingSetupPausesTheUnfinishedCropTrace() throws Exception {
         final AlignmentReviewBasis basis =
                 ReviewPluginFixtures.segmentedScaledAtlasBasis();
         final AlignmentReviewSession session = new AlignmentReviewSession(basis);
@@ -2588,12 +3518,12 @@ class ReviewControllerTest {
 
             findNamed(panel, "workflowStep1", JButton.class).doClick();
 
-            assertFalse(panel.canvas().tissueSupportTracing());
+            assertTrue(panel.canvas().tissueSupportTracing(), "Navigation keeps the resumable outline draft");
             assertTrue(panel.canvas().tissueSupportTracePoints().isEmpty());
             assertEquals(installed, session.state().content()
                     .reviewedTissueSupport());
             assertEquals(revision, session.state().contentRevision(),
-                    "discarding an unfinished crop polygon is view state only");
+                    "pausing an unfinished outline must not create a scientific revision");
         });
     }
 
@@ -2633,12 +3563,12 @@ class ReviewControllerTest {
             assertEquals("Match (Advanced)", match.getText());
 
             next.doClick();
-            assertFalse(border.isEnabled(),
+            assertTrue(border.isSelected(),
                     "Setup Next must bypass Advanced Match");
             assertTrue(match.isEnabled());
             assertTrue(controller.boundaryFitState().draft().isEmpty());
             back.doClick();
-            assertFalse(setup.isEnabled(),
+            assertTrue(setup.isSelected(),
                     "Border Back must return directly to Setup");
 
             structure.doClick();
@@ -2662,7 +3592,7 @@ class ReviewControllerTest {
 
             skip.doClick();
 
-            assertFalse(acceptExport.isEnabled());
+            assertTrue(acceptExport.isSelected());
             assertEquals(1, roiSession.snapshot().rois().size());
             assertEquals("DG left", roiSession.snapshot().rois()
                     .get(0).name());
@@ -2676,7 +3606,7 @@ class ReviewControllerTest {
     }
 
     @Test
-    void acceptWhileCropTraceIsUnfinishedDiscardsTraceBeforeAcceptance()
+    void acceptWhileCropTraceIsUnfinishedKeepsDraftAndRequestsFinish()
             throws Exception {
         final AlignmentReviewBasis basis =
                 ReviewPluginFixtures.segmentedScaledAtlasBasis();
@@ -2699,7 +3629,7 @@ class ReviewControllerTest {
 
             findNamed(panel, "persistentAccept", JButton.class).doClick();
 
-            assertFalse(panel.canvas().tissueSupportTracing());
+            assertTrue(panel.canvas().tissueSupportTracing());
             assertEquals(installed, session.state().content());
             assertEquals(revision, session.state().contentRevision());
             assertTrue(controller.acceptedAlignment().isEmpty());
@@ -2907,18 +3837,17 @@ class ReviewControllerTest {
                     "suggestBoundaryWarpPairs", JButton.class);
             final JButton skipBorder = findNamed(panel,
                     "skipBoundaryWarpStage", JButton.class);
-            final JButton skipInterior = findNamed(panel,
-                    "skipInteriorStage", JButton.class);
+            final JButton skipInterior = findButton(panel, "Continue to ROIs");
 
             match.doClick();
             skipMatch.doClick();
-            assertFalse(border.isEnabled());
+            assertTrue(border.isSelected());
             skipBorder.doClick();
-            assertFalse(interior.isEnabled());
+            assertTrue(interior.isSelected());
             skipInterior.doClick();
-            assertFalse(structure.isEnabled());
-            assertEquals(0, session.state().contentRevision(),
-                    "skipping empty optional stages is navigation only");
+            assertTrue(structure.isSelected());
+            assertEquals(1, session.state().contentRevision(), "Interior seeds and locks the current exterior");
+            controller.undo();
 
             match.doClick();
             startMatch.doClick();
@@ -2929,7 +3858,7 @@ class ReviewControllerTest {
             match.doClick();
             skipMatch.doClick();
             assertFalse(controller.boundaryFitState().active());
-            assertFalse(border.isEnabled());
+            assertTrue(border.isSelected());
 
             prepareBorder.doClick();
             assertTrue(controller.boundaryWarpState().active());
@@ -2940,104 +3869,50 @@ class ReviewControllerTest {
             skipBorder.doClick();
 
             assertFalse(controller.boundaryWarpState().active());
-            assertFalse(interior.isEnabled());
-            assertEquals(installed, session.state().content());
-            assertEquals(0, session.state().contentRevision(),
-                    "explicit Skip preserves installed placement and warp exactly");
+            assertTrue(interior.isSelected());
+            assertEquals(installed.manualPreviewAdjustment(), session.state().content().manualPreviewAdjustment());
+            assertTrue(session.state().content().outerBorderLocked());
+            assertEquals(3, session.state().contentRevision(), "Only the Interior grid is installed after undoing the first grid");
         });
     }
 
     @Test
-    void borderInteriorBorderPausesExactUnappliedGhostAndKeepsAppliedWarp()
-            throws Exception {
-        final AlignmentReviewBasis basis = matchingAtlasSupportBasis();
-        final AlignmentReviewSession session = new AlignmentReviewSession(
-                basis);
-        final ReviewController controller = new ReviewController(
-                session, ReviewPluginFixtures.preview(),
+    void borderInteriorBorderKeepsRequestedTargetsAndRequiresRecalculation() throws Exception {
+        final var basis = matchingAtlasSupportBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.preview(),
                 ReviewPluginFixtures::plane,
-                () -> new ReviewAcceptanceVerification(
-                        basis.sourceSnapshot(), basis.atlas()),
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
                 Runnable::run, Runnable::run);
-
         SwingUtilities.invokeAndWait(() -> {
-            final SwingReviewPanel panel = new SwingReviewPanel(controller);
+            final var panel = new SwingReviewPanel(controller);
             controller.attach(panel);
-            final JButton border = findNamed(panel,
-                    "workflowStep2", JButton.class);
-            final JButton interior = findNamed(panel,
-                    "workflowStep3", JButton.class);
-            final JButton structure = findNamed(panel,
-                    "workflowStep4", JButton.class);
-            final JButton prepare = findNamed(panel,
-                    "suggestBoundaryWarpPairs", JButton.class);
-
+            final var border = findNamed(panel, "workflowStep2", JButton.class);
+            final var interior = findNamed(panel, "workflowStep3", JButton.class);
             border.doClick();
-            prepare.doClick();
+            requestSmallCurrentBorderCorrection(controller);
             controller.calculateBoundaryWarpPreview();
-            final BoundaryWarpViewState paused =
-                    controller.boundaryWarpState();
-            assertTrue(paused.draft().isPresent());
-            assertTrue(paused.preview().isPresent());
-            assertTrue(paused.candidate().isPresent(),
-                    paused.message().orElse(""));
-            final AlignmentReviewContent beforeApply =
-                    session.state().content();
-            final long beforeRevision =
-                    session.state().contentRevision();
-            assertTrue(panel.canvas()
-                    .boundaryWarpPreviewVisibleForTests());
-
+            final var requested = controller.boundaryWarpState().drafts().stream()
+                    .flatMap(d -> d.matches().stream()).toList();
+            assertTrue(controller.canApplyBoundaryWarp());
+            final long revision = session.state().contentRevision();
             interior.doClick();
-
-            assertSame(paused, controller.boundaryWarpState(),
-                    "ordinary Next must pause the exact draft, requested "
-                            + "preview, audited endpoints, and candidate");
-            assertEquals(beforeApply, session.state().content());
-            assertEquals(beforeRevision,
-                    session.state().contentRevision());
-            assertFalse(panel.canvas()
-                    .boundaryWarpPreviewVisibleForTests(),
-                    "Interior shows only installed geometry");
-            assertTrue(panel.compactStatusTextForTests()
-                    .contains("not installed"));
-
+            assertEquals(revision + 1, session.state().contentRevision());
+            assertFalse(panel.canvas().boundaryWarpPreviewVisibleForTests());
+            assertFalse(controller.canApplyBoundaryWarp());
+            final var resumed = controller.boundaryWarpState().drafts().stream()
+                    .flatMap(d -> d.matches().stream()).toList();
+            assertEquals(requested.size(), resumed.size());
+            for (int i = 0; i < requested.size(); i++) {
+                assertEquals(requested.get(i).id(), resumed.get(i).id());
+                assertEquals(requested.get(i).tissuePreviewPoint(), resumed.get(i).tissuePreviewPoint());
+                assertEquals(requested.get(i).included(), resumed.get(i).included());
+            }
             border.doClick();
-            assertSame(paused, controller.boundaryWarpState());
-            assertTrue(panel.canvas()
-                    .boundaryWarpPreviewVisibleForTests());
-            assertEquals(paused.draft().orElseThrow().matches(),
-                    controller.boundaryWarpState().draft().orElseThrow()
-                            .matches(),
-                    "all requested endpoints must restore exactly");
-            assertEquals(paused.candidate().orElseThrow().auditedMatches(),
-                    controller.boundaryWarpState().candidate().orElseThrow()
-                            .auditedMatches(),
-                    "all safe endpoints must restore exactly");
-
-            controller.applyBoundaryWarp();
-            final AlignmentReviewContent installed =
-                    session.state().content();
-            final long installedRevision =
-                    session.state().contentRevision();
-            final String installedHash = installed.hemisphereWarp()
-                    .orElseThrow().diagnostics().contentSha256();
-            assertEquals(beforeRevision + 1, installedRevision,
-                    "Apply installs exactly one scientific revision");
-
-            interior.doClick();
-            assertEquals(installed, session.state().content());
-            assertEquals(installedRevision,
-                    session.state().contentRevision());
-            assertEquals(installedHash, session.state().content()
-                    .hemisphereWarp().orElseThrow().diagnostics()
-                    .contentSha256());
-            structure.doClick();
-            assertEquals(installed, session.state().content());
-            assertEquals(installedRevision,
-                    session.state().contentRevision(),
-                    "Interior and Structure render the same installed field "
-                            + "without adding a revision");
+            assertTrue(panel.canvas().boundaryWarpPreviewVisibleForTests());
+            assertFalse(controller.canApplyBoundaryWarp(), "Navigation does not silently recalculate authored drafts");
+            controller.calculateBoundaryWarpPreview();
+            assertTrue(controller.canApplyBoundaryWarp(), controller.boundaryWarpState().message().orElse(""));
         });
     }
 
@@ -3064,6 +3939,7 @@ class ReviewControllerTest {
         assertEquals(initialRevision, session.state().contentRevision());
         assertTrue(controller.boundaryWarpState().candidate().isEmpty(),
                 "preparing points performs no nonlinear solve");
+        requestSmallCurrentBorderCorrection(controller);
         controller.calculateBoundaryWarpPreview();
         assertTrue(controller.boundaryWarpState().candidate().isPresent(),
                 controller.boundaryWarpState().message().orElse(""));
@@ -3184,8 +4060,15 @@ class ReviewControllerTest {
                 restored.tissuePreviewPoint());
         assertTrue(controller.boundaryWarpState().dirty());
         controller.calculateBoundaryWarpPreview();
-        assertTrue(controller.boundaryWarpState().candidate().isPresent(),
-                controller.boundaryWarpState().message().orElse(""));
+        assertTrue(controller.boundaryWarpState().candidate().isEmpty(),
+                "re-including a crossed assignment cannot create a safe preview");
+        final String failureMessage = controller.boundaryWarpState().message().orElse("")
+                .toLowerCase(java.util.Locale.ROOT);
+        assertTrue(failureMessage.contains("cross")
+                        || ((failureMessage.contains("folded") || failureMessage.contains("collapsed"))
+                                && failureMessage.contains("near preview")),
+                "The crossed assignment must report its failed geometry and location: "
+                        + controller.boundaryWarpState().message().orElse(""));
         assertEquals(0, controller.state().contentRevision(),
                 "exclude/include remains transient draft state");
     }
@@ -3366,9 +4249,13 @@ class ReviewControllerTest {
         assertFalse(controller.boundaryWarpState().draft().orElseThrow()
                 .matches().stream().filter(value -> value.id().equals(
                         ignoredId)).findFirst().orElseThrow().included());
-        assertTrue(controller.boundaryWarpState().draft().orElseThrow()
-                .matches().stream().noneMatch(value -> value.id().equals(
-                        deletedId)));
+        assertFalse(controller.boundaryWarpState().draft().orElseThrow()
+                .matches().stream().filter(value -> value.id().equals(
+                        deletedId))
+                        .findFirst()
+                        .orElseThrow()
+                        .included(),
+                "a deleted point remains an excluded arc boundary so detection cannot silently fit through it");
         assertEquals(3, controller.boundaryWarpState().primary()
                 .pendingEditCount());
         assertEquals(1, warpWorker.tasks.size(),
@@ -3393,7 +4280,42 @@ class ReviewControllerTest {
     }
 
     @Test
-    void unchangedBoundarySnapIsAQuietNoOp() {
+    void deletedBorderPointsStayReleasedAfterResetRequestedMoves() {
+        final var basis = matchingAtlasSupportBasis();
+        final var controller =
+                new ReviewController(
+                        new AlignmentReviewSession(basis),
+                        ReviewPluginFixtures.preview(),
+                        ReviewPluginFixtures::plane,
+                        () ->
+                                new ReviewAcceptanceVerification(
+                                        basis.sourceSnapshot(), basis.atlas()),
+                        Runnable::run,
+                        Runnable::run);
+        controller.attach(new CapturingView());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 6);
+        final String deletedId =
+                controller.boundaryWarpState().draft().orElseThrow().matches().get(2).id();
+        controller.removeBoundaryWarpMatch(deletedId);
+
+        controller.resetBoundaryWarpRequestedMoves();
+
+        final var deleted =
+                controller.boundaryWarpState().draft().orElseThrow().matches().stream()
+                        .filter(match -> match.id().equals(deletedId))
+                        .findFirst()
+                        .orElseThrow();
+        assertFalse(
+                deleted.included(), "resetting requests cannot restore a released detector arc");
+        assertEquals(
+                org.atlasalign.application.manual.BoundaryFitMatchOrigin.DELETED,
+                deleted.origin(),
+                "a deleted point must remain hidden after resetting requested moves");
+        controller.close();
+    }
+
+    @Test
+    void unchangedBoundarySnapRetainsCoordinatesAndRecordsManualAuthorship() {
         final AlignmentReviewBasis basis = matchingAtlasSupportBasis();
         final ReviewController controller = new ReviewController(
                 new AlignmentReviewSession(basis),
@@ -3413,8 +4335,13 @@ class ReviewControllerTest {
         assertDoesNotThrow(() -> controller.completeBoundaryWarpMatch(
                 match.id(), match.tissuePreviewPoint()));
 
-        assertSame(before, controller.boundaryWarpState(),
-                "an unchanged snapped release must not start a new solve or publish an error");
+        final var after = controller.boundaryWarpState();
+        assertEquals(before.primary().withManuallyEditedTargets(java.util.Set.of(match.id())), after.primary());
+        assertEquals(before.secondary(), after.secondary());
+        assertTrue(after.message().orElseThrow().contains("preview outdated"),
+                "manual authorship invalidates the combined preview without starting a solve");
+        assertEquals(before.loading(), after.loading());
+        controller.close();
     }
 
     @Test
@@ -3441,13 +4368,22 @@ class ReviewControllerTest {
         assertTrue(rejected.candidate().isEmpty());
         assertTrue(rejected.preview().isEmpty(),
                 "a failed calculation must not display a plausible but unaudited requested warp");
-        assertTrue(rejected.safetyReport().isPresent());
+        assertTrue(rejected.message().orElse("").contains("conflicting"),
+                rejected.message().orElse(""));
+        assertTrue(rejected.primary().manuallyEditedTargetIds().contains(
+                prepared.matches().get(1).id()),
+                "a failed side must retain manual provenance so Snap cannot replace that target");
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.LEFT)
+                .orElseThrow().contains("failed"));
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.RIGHT)
+                .orElseThrow().contains("not calculated"),
+                "the other side must be reported as not calculated after an early failure");
         assertThrows(IllegalStateException.class, controller::applyBoundaryWarp);
         assertEquals(before, session.state());
     }
 
     @Test
-    void partialBoundaryApplyRebasesOnTheExactInstalledControls() {
+    void strictBoundaryApplyRebasesOnTheExactInstalledControls() {
         final AlignmentReviewBasis basis = matchingAtlasSupportBasis();
         final AlignmentReviewSession session = new AlignmentReviewSession(
                 basis);
@@ -3460,17 +4396,15 @@ class ReviewControllerTest {
         controller.attach(new CapturingView());
         controller.startBoundaryWarp(
                 ManualHemisphereWarp2D.AtlasSide.LEFT, 4);
-        final var initial = controller.boundaryWarpState().draft()
-                .orElseThrow();
-        controller.moveBoundaryWarpMatch(initial.matches().get(0).id(),
-                ReviewController.BoundaryFitEndpoint.TISSUE,
-                new Point2D(98.0, 78.0));
+        requestSmallCurrentBorderCorrection(controller);
         controller.calculateBoundaryWarpPreview();
         final var candidate = controller.boundaryWarpState().candidate()
                 .orElseThrow(() -> new AssertionError(controller
                         .boundaryWarpState().message().orElse("")));
-        assertFalse(candidate.completesRequestedWarp(),
-                "the deliberately large finite request must exercise the safe-step rebase");
+        assertTrue(candidate.completesRequestedWarp(),
+                "an exact correction must reach every requested endpoint");
+        assertEquals(1.0, candidate.safeStepFraction());
+        assertEquals(candidate.matches(), candidate.auditedMatches());
         final var installedById = candidate.replacementControls().stream()
                 .collect(java.util.stream.Collectors.toMap(
                         ManualWarpControl::id,
@@ -3478,13 +4412,17 @@ class ReviewControllerTest {
 
         controller.applyBoundaryWarp();
 
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 4);
         final var remainder = controller.boundaryWarpState().draft()
                 .orElseThrow();
-        assertEquals(candidate.matches().stream()
-                        .map(match -> match.tissuePreviewPoint()).toList(),
-                remainder.matches().stream()
-                        .map(match -> match.tissuePreviewPoint()).toList(),
-                "the remaining reviewer-requested tissue endpoints stay exact while atlas anchors rebase to the installed exterior");
+        final var installedWarp = session.state().content().hemisphereWarp().orElseThrow();
+        for (final var match : candidate.matches()) {
+            assertPoint(
+                    match.tissuePreviewPoint(),
+                    installedWarp.apply(
+                            ManualHemisphereWarp2D.AtlasSide.LEFT,
+                            candidate.request().baselineFor(match.id()).sourcePoint()));
+        }
         for (final var baseline : remainder.baselinePoints()) {
             final ManualWarpControl installed = installedById.get(
                     baseline.controlId());
@@ -3493,14 +4431,14 @@ class ReviewControllerTest {
             }
             assertEquals(installed.sourcePoint(), baseline.sourcePoint());
             assertEquals(installed.targetPoint(), baseline.targetPoint(),
-                    "the next pass must start at the exact installed safe endpoint");
+                    "the next pass must start at the exact installed endpoint");
         }
         assertEquals(1, session.state().contentRevision(),
-                "one safe step installs exactly one review revision");
+                "one complete correction installs exactly one review revision");
     }
 
     @Test
-    void applyingOneBoundarySideRebasesAndPreservesOtherSideEdits() {
+    void manualBothSidePreviewAppliesAtomicallyAcrossSideSwitchAndOneUndo() {
         final AlignmentReviewBasis basis = matchingAtlasSupportBasis();
         final AlignmentReviewSession session = new AlignmentReviewSession(
                 basis);
@@ -3513,34 +4451,84 @@ class ReviewControllerTest {
         controller.attach(new CapturingView());
         controller.startBoundaryWarp(
                 ManualHemisphereWarp2D.AtlasSide.LEFT, 4);
+        requestSmallCurrentBorderCorrection(controller);
+        final var originalLeft = controller.boundaryWarpState().primary().draft().orElseThrow();
+        final var originalRight = controller.boundaryWarpState().secondary().draft().orElseThrow();
+        final var before = session.state();
         controller.calculateBoundaryWarpPreview();
-        assertTrue(controller.boundaryWarpState().candidate().isPresent());
+        assertTrue(controller.boundaryWarpState().primary().candidate().isPresent());
+        assertTrue(controller.boundaryWarpState().secondary().candidate().isPresent());
+        assertTrue(controller.canApplyBoundaryWarp());
 
         controller.activateBoundaryWarpSide(
                 ManualHemisphereWarp2D.AtlasSide.RIGHT);
-        final var right = controller.boundaryWarpState().draft()
-                .orElseThrow();
-        final Point2D replacement = right.tissueBoundary()
-                .get(right.tissueBoundary().size() / 3).point();
-        controller.moveBoundaryWarpMatch(right.matches().get(0).id(),
-                ReviewController.BoundaryFitEndpoint.TISSUE,
-                replacement);
-        final List<org.atlasalign.application.manual.BoundaryFitMatch>
-                editedRight = controller.boundaryWarpState().draft()
-                        .orElseThrow().matches();
+        assertTrue(controller.canApplyBoundaryWarp(),
+                "changing the active hemisphere must not reorder or invalidate the compound preview");
         controller.activateBoundaryWarpSide(
                 ManualHemisphereWarp2D.AtlasSide.LEFT);
-        assertTrue(controller.boundaryWarpState().candidate().isPresent());
+        assertTrue(controller.canApplyBoundaryWarp());
 
         controller.applyBoundaryWarp();
 
         assertEquals(1, session.state().contentRevision());
-        assertEquals(ManualHemisphereWarp2D.AtlasSide.RIGHT,
-                controller.boundaryWarpState().draft().orElseThrow()
-                        .targetSide());
-        assertEquals(editedRight, controller.boundaryWarpState().draft()
-                .orElseThrow().matches(),
-                "applying the left side must preserve every edited right-side draft point");
+        final var installed = session.state().content().hemisphereWarp().orElseThrow();
+        assertTrue(installed.controls().stream().anyMatch(control ->
+                control.atlasSide() == ManualHemisphereWarp2D.AtlasSide.LEFT));
+        assertTrue(installed.controls().stream().anyMatch(control ->
+                control.atlasSide() == ManualHemisphereWarp2D.AtlasSide.RIGHT));
+        assertTrue(controller.boundaryWarpState().drafts().isEmpty());
+        assertEquals(List.of(originalLeft, originalRight),
+                controller.archivedBoundaryWarpDraft().drafts(),
+                "the archived and persisted drafts retain the original authored requests");
+
+        controller.undo();
+        assertEquals(before.content(), session.state().content(),
+                "one controller Undo must remove both staged hemisphere edits together");
+        controller.redo();
+        assertEquals(installed.snapshot(), session.state().content().hemisphereWarp().orElseThrow().snapshot(),
+                "one controller Redo must restore both saved meshes exactly");
+    }
+
+    @Test
+    void failedSecondManualSideKeepsBothDraftsAndDoesNotInstallStagedFirstSide() {
+        final AlignmentReviewBasis basis = matchingAtlasSupportBasis();
+        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
+        final ReviewController controller = new ReviewController(session,
+                ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run);
+        controller.attach(new CapturingView());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 4);
+        requestSmallCurrentBorderCorrection(controller);
+        final var originalLeft = controller.boundaryWarpState().primary().draft().orElseThrow();
+        controller.calculateBoundaryWarpPreview();
+        assertTrue(controller.canApplyBoundaryWarp());
+        controller.activateBoundaryWarpSide(ManualHemisphereWarp2D.AtlasSide.RIGHT);
+        final var right = controller.boundaryWarpState().draft().orElseThrow();
+        final var duplicateAtlasPoint = right.matches().get(0).atlasPreviewPoint();
+        controller.moveBoundaryWarpMatch(right.matches().get(1).id(),
+                ReviewController.BoundaryFitEndpoint.ATLAS, duplicateAtlasPoint);
+        final var originalRight = controller.boundaryWarpState().draft().orElseThrow();
+        final var rightManualIds = controller.boundaryWarpState().primary().manuallyEditedTargetIds();
+        assertFalse(controller.canApplyBoundaryWarp(),
+                "editing either side invalidates the previously calculated compound Apply");
+        controller.activateBoundaryWarpSide(ManualHemisphereWarp2D.AtlasSide.LEFT);
+        final var before = session.state();
+
+        controller.calculateBoundaryWarpPreview();
+
+        assertEquals(before, session.state(), "a failed second side must not install the staged first side");
+        assertEquals(originalLeft, controller.boundaryWarpState().primary().draft().orElseThrow());
+        assertEquals(originalRight, controller.boundaryWarpState().secondary().draft().orElseThrow());
+        assertEquals(rightManualIds, controller.boundaryWarpState().secondary().manuallyEditedTargetIds(),
+                "failed-side manual placement IDs remain available to the next Snap");
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.LEFT)
+                .orElseThrow().contains("calculated and staged"));
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.RIGHT)
+                .orElseThrow().contains("failed"));
+        assertFalse(controller.canApplyBoundaryWarp());
+        assertThrows(IllegalStateException.class, controller::applyBoundaryWarp);
+        controller.close();
     }
 
     @Test
@@ -3602,6 +4590,44 @@ class ReviewControllerTest {
         assertTrue(controller.boundaryWarpState().candidate().isEmpty());
         assertTrue(controller.boundaryWarpState().draft().isEmpty());
         assertTrue(controller.boundaryWarpState().recheckSuggested());
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.LEFT).isEmpty(),
+                "an invalidated calculation must not leave a stale per-side calculating status");
+        assertFalse(controller.canApplyBoundaryWarp());
+    }
+
+    @Test
+    void cancellingManualBilateralPreviewKeepsBothRequestsAndInstallsNothing() {
+        final AlignmentReviewBasis basis = matchingAtlasSupportBasis();
+        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
+        final QueuedExecutor warpWorker = new QueuedExecutor();
+        final ReviewController controller = new ReviewController(session,
+                ReviewPluginFixtures.preview(), ReviewPluginFixtures::plane,
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, warpWorker, Runnable::run, () -> { });
+        controller.attach(new CapturingView());
+        controller.startBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT, 4);
+        warpWorker.run(0);
+        final var left = controller.boundaryWarpState().primary().draft().orElseThrow();
+        final var right = controller.boundaryWarpState().secondary().draft().orElseThrow();
+        final var before = session.state();
+
+        controller.calculateBoundaryWarpPreview();
+        assertTrue(controller.boundaryWarpState().loading());
+        assertEquals(2, warpWorker.tasks.size());
+        controller.cancelBoundaryWarp();
+        warpWorker.run(1);
+
+        assertFalse(controller.boundaryWarpState().loading());
+        assertEquals(left.matches(), controller.boundaryWarpState().primary().draft().orElseThrow().matches());
+        assertEquals(left.baselinePoints(), controller.boundaryWarpState().primary().draft().orElseThrow().baselinePoints());
+        assertEquals(right.matches(), controller.boundaryWarpState().secondary().draft().orElseThrow().matches());
+        assertEquals(right.baselinePoints(), controller.boundaryWarpState().secondary().draft().orElseThrow().baselinePoints());
+        assertTrue(controller.boundaryWarpState().primary().candidate().isEmpty());
+        assertTrue(controller.boundaryWarpState().secondary().candidate().isEmpty());
+        assertTrue(controller.boundaryWarpProgressStatus(ManualHemisphereWarp2D.AtlasSide.LEFT)
+                .orElseThrow().contains("stopped"));
+        assertEquals(before, session.state());
+        controller.close();
     }
 
     @Test
@@ -3629,13 +4655,15 @@ class ReviewControllerTest {
             final JButton cancel = findNamed(panel,
                     "cancelBoundaryWarp", JButton.class);
 
-            assertEquals("1 Border", border.getText());
+            assertEquals("Border", border.getText());
             assertTrue(border.isEnabled());
             border.doClick();
-            assertFalse(border.isEnabled(),
+            assertTrue(border.isSelected(),
                     "the current wizard stage is visibly selected");
-            assertTrue(controller.boundaryWarpState().draft().isEmpty(),
-                    "entering optional Border must not create a draft");
+            assertEquals("Border (current)", border.getText());
+            assertTrue(controller.boundaryWarpState().draft().isPresent(),
+                    "entering Border prepares a preview without installing a warp");
+            assertTrue(controller.state().content().hemisphereWarp().isEmpty());
             suggest.doClick();
             assertTrue(controller.boundaryWarpState().draft().isPresent());
             assertTrue(suggest.isEnabled());
@@ -3648,7 +4676,7 @@ class ReviewControllerTest {
             assertTrue(accept.isEnabled());
 
             border.doClick();
-            assertFalse(border.isEnabled());
+            assertTrue(border.isSelected());
 
             cancel.doClick();
             assertFalse(controller.boundaryWarpState().active());
@@ -3751,7 +4779,7 @@ class ReviewControllerTest {
 
             assertFalse(labels.isSelected());
             assertFalse(grid.isSelected());
-            assertEquals(48, gridCount.getSelectedItem());
+            assertEquals(24, gridCount.getSelectedItem());
             assertEquals(48, structureCount.getSelectedItem());
             assertEquals(List.of(4, 6, 8, 12, 16, 24, 32, 48, 64),
                     java.util.stream.IntStream.range(0,
@@ -3761,14 +4789,14 @@ class ReviewControllerTest {
                     .isVisible());
             assertTrue(findNamed(panel, "persistentRedo", JButton.class)
                     .isVisible());
-            assertTrue(findNamed(panel, "persistentReset", JButton.class)
-                    .isVisible());
-            assertTrue(findNamed(panel, "persistentClearWarp", JButton.class)
-                    .isVisible());
+            assertFalse(findNamed(panel, "persistentReset", JButton.class)
+                    .isVisible(), "Specialist action is available through Advanced");
+            assertFalse(findNamed(panel, "persistentClearWarp", JButton.class)
+                    .isVisible(), "Specialist action is available through Advanced");
             assertTrue(findNamed(panel, "persistentBack", JButton.class)
                     .isVisible());
-            assertTrue(findNamed(panel, "persistentAccept", JButton.class)
-                    .isVisible());
+            assertFalse(findNamed(panel, "persistentAccept", JButton.class)
+                    .isVisible(), "Specialist action is available through Advanced");
             labels.doClick();
             grid.doClick();
             opacity.setValue(40);
@@ -3780,136 +4808,74 @@ class ReviewControllerTest {
     }
 
     @Test
-    void reviewStartsInSetupAndInteriorWaitsForExplicitGridAction()
-            throws Exception {
-        final AlignmentReviewBasis basis =
-                ReviewPluginFixtures.segmentedScaledAtlasBasis();
-        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
-        final ReviewController controller = new ReviewController(
-                session, ReviewPluginFixtures.segmentedPreview(),
+    void explicitInteriorEntrySeedsBothSidesAndDensityUpdatesBoth() throws Exception {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.segmentedPreview(),
                 new CatalogPlaneSource(false, false),
-                () -> new ReviewAcceptanceVerification(
-                        basis.sourceSnapshot(), basis.atlas()),
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
                 Runnable::run, Runnable::run);
-
         SwingUtilities.invokeAndWait(() -> {
-            final SwingReviewPanel panel = new SwingReviewPanel(controller);
+            final var panel = new SwingReviewPanel(controller);
             controller.attach(panel);
-            final JButton setup = findNamed(panel,
-                    "workflowStep0", JButton.class);
-            final JButton place = findNamed(panel,
-                    "workflowStep1", JButton.class);
-            final JButton interior = findNamed(panel,
-                    "workflowStep3", JButton.class);
-            final JButton setGrid = findNamed(panel,
-                    "setInteriorGridControls", JButton.class);
-
-            assertFalse(setup.isEnabled());
-            assertEquals(ReviewCanvas.InteractionTool.TRANSFORM,
-                    panel.canvas().interactionTool());
-            assertTrue(session.state().content().hemisphereWarp().isEmpty());
             assertEquals(0, session.state().contentRevision());
-
-            interior.doClick();
-
-            assertFalse(interior.isEnabled());
-            assertEquals(ReviewCanvas.InteractionTool.POINTS,
-                    panel.canvas().interactionTool());
-            assertEquals(0, session.state().contentRevision(),
-                    "entering optional Interior is navigation only");
             assertTrue(session.state().content().hemisphereWarp().isEmpty());
-
-            setGrid.doClick();
-
+            final var interior = findNamed(panel, "workflowStep3", JButton.class);
+            interior.doClick();
+            assertTrue(interior.isSelected());
+            assertEquals(ReviewCanvas.InteractionTool.POINTS, panel.canvas().interactionTool());
+            assertTrue(panel.canvas().singleTissuePane());
             assertEquals(1, session.state().contentRevision());
-            assertEquals(48, controls(session,
-                    ManualHemisphereWarp2D.AtlasSide.LEFT,
+            assertTrue(session.state().content().outerBorderLocked());
+            for (var side : ManualHemisphereWarp2D.AtlasSide.values())
+                assertEquals(24, controls(session, side, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size());
+            findNamed(panel, "gridControlDensity", JComboBox.class).setSelectedItem(12);
+            findNamed(panel, "setInteriorGridControls", JButton.class).doClick();
+            assertEquals(2, session.state().contentRevision());
+            for (var side : ManualHemisphereWarp2D.AtlasSide.values())
+                assertEquals(12, controls(session, side, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size());
+            final var match = findNamed(panel, "workflowStep1", JButton.class);
+            assertFalse(match.isEnabled());
+            controller.undo();
+            assertEquals(24, controls(session, ManualHemisphereWarp2D.AtlasSide.RIGHT,
                     ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size());
-            assertEquals(0, controls(session,
-                    ManualHemisphereWarp2D.AtlasSide.RIGHT,
-                    ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size());
-            place.doClick();
-            assertFalse(place.isEnabled(),
-                    "coarse placement must remain locked after local refinement starts");
-            assertEquals(ReviewCanvas.InteractionTool.POINTS,
-                    panel.canvas().interactionTool());
-
             controller.undo();
             assertTrue(session.state().content().hemisphereWarp().isEmpty());
-            assertTrue(place.isEnabled(),
-                    "Undo must reopen coarse placement without another edit");
-            place.doClick();
-            assertFalse(panel.canvas().singleTissuePane(),
-                    "Match uses independently fitted tissue and atlas panes");
+            assertTrue(match.isEnabled());
+            match.doClick();
+            assertFalse(panel.canvas().singleTissuePane());
         });
     }
 
     @Test
-    void skipInteriorPreservesEmptyActiveAndRevisitedInstalledState()
-            throws Exception {
-        final AlignmentReviewBasis basis =
-                ReviewPluginFixtures.segmentedScaledAtlasBasis();
-        final AlignmentReviewSession session =
-                new AlignmentReviewSession(basis);
-        final ReviewController controller = new ReviewController(
-                session, ReviewPluginFixtures.segmentedPreview(),
+    void continueInteriorKeepsDotsAndUndoRedoAndRevisitPreserveThem() throws Exception {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session, ReviewPluginFixtures.segmentedPreview(),
                 new CatalogPlaneSource(false, false),
-                () -> new ReviewAcceptanceVerification(
-                        basis.sourceSnapshot(), basis.atlas()),
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
                 Runnable::run, Runnable::run);
-
         SwingUtilities.invokeAndWait(() -> {
-            final SwingReviewPanel panel = new SwingReviewPanel(controller);
+            final var panel = new SwingReviewPanel(controller);
             controller.attach(panel);
-            final JButton interior = findNamed(panel,
-                    "workflowStep3", JButton.class);
-            final JButton skip = findNamed(panel,
-                    "skipInteriorStage", JButton.class);
-            final JButton setGrid = findNamed(panel,
-                    "setInteriorGridControls", JButton.class);
-            final JButton addOne = findNamed(panel,
-                    "addInteriorPoint", JButton.class);
-
+            final var interior = findNamed(panel, "workflowStep3", JButton.class);
             interior.doClick();
-            skip.doClick();
-            assertEquals(0, session.state().contentRevision(),
-                    "skipping empty Interior creates no revision");
-            assertTrue(session.state().content().hemisphereWarp().isEmpty());
-
-            interior.doClick();
-            setGrid.doClick();
-            final AlignmentReviewContent installed =
-                    session.state().content();
-            final long installedRevision =
-                    session.state().contentRevision();
-            addOne.doClick();
+            final var installed = session.state().content();
+            final long revision = session.state().contentRevision();
+            findNamed(panel, "addInteriorPoint", JButton.class).doClick();
             assertTrue(panel.canvas().manualWarpPointPlacementArmed());
-
-            skip.doClick();
-
-            assertFalse(panel.canvas().manualWarpPointPlacementArmed(),
-                    "Skip discards only the unfinished add-one gesture");
+            findButton(panel, "Continue to ROIs").doClick();
+            assertFalse(panel.canvas().manualWarpPointPlacementArmed());
             assertEquals(installed, session.state().content());
-            assertEquals(installedRevision,
-                    session.state().contentRevision(),
-                    "Skip preserves every installed control exactly");
-
+            assertEquals(revision, session.state().contentRevision());
             controller.undo();
             assertTrue(session.state().content().hemisphereWarp().isEmpty());
             controller.redo();
-            assertEquals(installed, session.state().content(),
-                    "Skip must not interfere with exact Undo/Redo history");
-
-            final long revisitedRevision =
-                    session.state().contentRevision();
-            interior.doClick();
-            assertEquals(revisitedRevision,
-                    session.state().contentRevision(),
-                    "revisiting Interior must not auto-seed controls");
-            skip.doClick();
             assertEquals(installed, session.state().content());
-            assertEquals(revisitedRevision,
-                    session.state().contentRevision());
+            final long resumedRevision = session.state().contentRevision();
+            interior.doClick();
+            assertEquals(resumedRevision, session.state().contentRevision(), "Existing grids are resumed exactly");
+            assertEquals(installed, session.state().content());
         });
     }
 
@@ -3926,8 +4892,10 @@ class ReviewControllerTest {
                         basis.sourceSnapshot(), basis.atlas()),
                 Runnable::run, Runnable::run);
 
+        final SwingReviewPanel[] holder = new SwingReviewPanel[1];
         SwingUtilities.invokeAndWait(() -> {
             final SwingReviewPanel panel = new SwingReviewPanel(controller);
+            holder[0] = panel;
             controller.attach(panel);
             final JComboBox<?> setupGuide = findNamed(panel,
                     "setupAnatomyGuideSearch", JComboBox.class);
@@ -3949,7 +4917,7 @@ class ReviewControllerTest {
             assertTrue(structureGuide.getItemAt(2).toString()
                     .contains("Dentate gyrus, granule cell layer"),
                     "preset choices must show their full verified labels");
-            assertFalse(setup.isEnabled());
+            assertTrue(setup.isSelected());
             assertEquals(ReviewCanvas.InteractionTool.TRANSFORM,
                     panel.canvas().interactionTool());
 
@@ -4043,16 +5011,30 @@ class ReviewControllerTest {
             structureQuery.setText("CA1");
             assertEquals(Optional.of("cc"), panel.selectedGuideAcronymForTests(),
                     "typing offers matches without silently choosing anatomy");
-            hierarchy.setSelectionRow(1);
-            assertTrue(structureGuide.getSelectedItem().toString()
-                    .startsWith("CA1"),
-                    "less-common verified acronyms remain selectable");
-            assertTrue(setupGuide.getSelectedItem().toString()
-                    .startsWith("CA1"),
-                    "typed ontology choices must mirror back to Setup & Plane");
-            assertEquals(Optional.of("CA1"),
-                    panel.selectedGuideAcronymForTests());
         });
+        final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        final var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        do {
+            SwingUtilities.invokeAndWait(() -> {
+                final var matches = findNamed(holder[0], "atlasGuideSuggestions", javax.swing.JList.class);
+                ready.set(matches.getModel().getSize() > 0 && matches.getModel().getElementAt(0)
+                        instanceof org.atlasalign.atlas.AtlasRegion region && region.acronym().equals("CA1"));
+            });
+            if (!ready.get()) Thread.sleep(20);
+        } while (!ready.get() && System.nanoTime() < deadline);
+        assertTrue(ready.get(), "Async suggestions must expose the verified acronym");
+        SwingUtilities.invokeAndWait(() -> {
+            final var panel = holder[0];
+            final var search = findNamed(panel, "atlasGuideLiveSearch", JTextField.class);
+            final var matches = findNamed(panel, "atlasGuideSuggestions", javax.swing.JList.class);
+            matches.setSelectedIndex(0);
+            search.getActionMap().get("activateSuggestion").actionPerformed(
+                    new java.awt.event.ActionEvent(search, java.awt.event.ActionEvent.ACTION_PERFORMED, "Enter"));
+            assertTrue(findNamed(panel, "ontologyGuideSearch", JComboBox.class).getSelectedItem().toString().startsWith("CA1"));
+            assertTrue(findNamed(panel, "setupAnatomyGuideSearch", JComboBox.class).getSelectedItem().toString().startsWith("CA1"));
+            assertEquals(Optional.of("CA1"), panel.selectedGuideAcronymForTests());
+        });
+        controller.close();
     }
 
     private static PopupMenuListener panelPopupListener(
@@ -4122,6 +5104,80 @@ class ReviewControllerTest {
     }
 
     @Test
+    void clippingSwitchIsVisibleAndPreservesAlignmentAndDrawnRois() throws Exception {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session,
+                ReviewPluginFixtures.segmentedPreview(),
+                new CatalogPlaneSource(false, false),
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run);
+        SwingUtilities.invokeAndWait(() -> {
+            final var panel = new SwingReviewPanel(controller);
+            controller.attach(panel);
+            applyConfirmedOutline(controller, basis);
+            controller.setTissueClippingEnabled(true);
+            findNamed(panel, "workflowStep4", JButton.class).doClick();
+            final var rois = panel.manualRoiSessionForTests();
+            rois.newPolygon("Keep exact ROI", ReviewerRoiSide.LEFT, RoiPartOperation.ADD);
+            rois.addVertex(new Point2D(10, 10));
+            rois.addVertex(new Point2D(40, 10));
+            rois.addVertex(new Point2D(40, 40));
+            rois.addVertex(new Point2D(10, 40));
+            rois.finishActivePart();
+            final var roiBefore = rois.snapshot();
+            final var before = session.state().content();
+            assertTrue(before.tissueClippingEnabled());
+            assertTrue(before.outlineWarp().isPresent());
+            final var clipping = findNamed(panel, "displayTissueClipping", JCheckBox.class);
+            assertEquals("interactionToolbarRow", clipping.getParent().getName(),
+                    "the clipping control must be directly available, not hidden in View");
+            assertTrue(clipping.isVisible() && clipping.isEnabled());
+            clipping.doClick();
+            final var after = session.state().content();
+            assertFalse(after.tissueClippingEnabled());
+            assertFalse(panel.canvas().tissueClippingEnabled());
+            assertEquals(before.outlineWarp(), after.outlineWarp());
+            assertEquals(before.hemisphereWarp(), after.hemisphereWarp());
+            assertEquals(before.localWarp(), after.localWarp());
+            assertEquals(before.manualSidePlacement(), after.manualSidePlacement());
+            assertEquals(before.reviewedTissueSupport(), after.reviewedTissueSupport());
+            assertEquals(roiBefore, rois.snapshot());
+            controller.undo();
+            assertTrue(clipping.isSelected());
+            assertTrue(panel.canvas().tissueClippingEnabled());
+            assertEquals(before, session.state().content());
+            assertEquals(roiBefore, rois.snapshot());
+        });
+    }
+
+    @Test
+    void setupCropDisclosureEnablesBoundaryHandlesWithoutEditingAlignment() throws Exception {
+        final var basis = ReviewPluginFixtures.segmentedScaledAtlasBasis();
+        final var session = new AlignmentReviewSession(basis);
+        final var controller = new ReviewController(session,
+                ReviewPluginFixtures.segmentedPreview(),
+                new CatalogPlaneSource(false, false),
+                () -> new ReviewAcceptanceVerification(basis.sourceSnapshot(), basis.atlas()),
+                Runnable::run, Runnable::run);
+        SwingUtilities.invokeAndWait(() -> {
+            final var panel = new SwingReviewPanel(controller);
+            controller.attach(panel);
+            final var before = session.state().content();
+            final long revision = session.state().contentRevision();
+            final var disclosure = findNamed(panel, "editSectionOutline", JButton.class);
+            disclosure.doClick();
+            assertTrue(panel.canvas().tissueSupportEditing(),
+                    "Edit outline must activate handles, not merely show drawing buttons");
+            assertEquals(ReviewCanvas.InteractionTool.POINTS, panel.canvas().interactionTool());
+            disclosure.doClick();
+            assertFalse(panel.canvas().tissueSupportEditing());
+            assertEquals(before, session.state().content());
+            assertEquals(revision, session.state().contentRevision());
+        });
+    }
+
+    @Test
     void persistentWorkflowActionsAreNotHorizontallyClippedAtSupportedSizes()
             throws Exception {
         final AlignmentReviewBasis basis = ReviewPluginFixtures.basis();
@@ -4169,8 +5225,7 @@ class ReviewControllerTest {
                 }
                 for (final String name : List.of(
                         "persistentBack", "persistentUndo", "persistentRedo",
-                        "persistentReset", "persistentAccept",
-                        "persistentClearWarp")) {
+                        "persistentStagePrimary", "advancedAlignmentActions")) {
                     assertTrue(findNamed(panel, name, JButton.class)
                             .isVisible());
                 }
@@ -4219,7 +5274,10 @@ class ReviewControllerTest {
             assertTrue(SwingReviewPanel.workflowGuideText()
                     .contains("Create from guide"));
 
-            findNamed(panel, "manualRoiMoreDrawing", javax.swing.JToggleButton.class).doClick();
+            assertTrue(findNamed(panel, "manualRoiMoreDrawing", javax.swing.JToggleButton.class).isSelected(),
+                    "Drawing and Fiji import tools are exposed by default");
+            assertFalse(findNamed(panel, "manualRoiExport", JButton.class).isVisible(),
+                    "The shared Export step owns export; its duplicate editor action stays hidden");
             for (final Dimension size : List.of(
                     new Dimension(1280, 800),
                     new Dimension(1024, 768))) {
@@ -4241,7 +5299,7 @@ class ReviewControllerTest {
                         "manualRoiCancelUnfinished",
                         "manualRoiSendToManager",
                         "manualRoiImportFromManager", "manualRoiPreview",
-                        "manualRoiExport", "workflowGuide")) {
+                        "workflowGuide")) {
                     final Component component = findNamed(
                             panel, name, Component.class);
                     assertTrue(component.getWidth() > 0,
@@ -4315,7 +5373,7 @@ class ReviewControllerTest {
             final JButton calculateStructure = findButton(panel,
                     "Calculate structure preview");
             final JButton acrossSide = findButton(panel,
-                    "Set 24 across side");
+                    "Update dots both sides");
             final JButton interior = findNamed(panel,
                     "workflowStep3", JButton.class);
             final JButton structureStep = findNamed(panel,
@@ -4351,11 +5409,9 @@ class ReviewControllerTest {
             assertEquals(4, controls(session,
                     ManualHemisphereWarp2D.AtlasSide.RIGHT,
                     ManualWarpControlOrigin.STRUCTURE_GUIDE).size());
-            assertEquals(28, warp.manualControls(
-                    ManualHemisphereWarp2D.AtlasSide.LEFT).size());
-            assertEquals(28, warp.manualControls(
-                    ManualHemisphereWarp2D.AtlasSide.RIGHT).size());
-            assertEquals(56, panel.canvas().visibleManualWarpControls().size());
+            assertEquals(4 + controls(session, ManualHemisphereWarp2D.AtlasSide.LEFT, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size(), warp.manualControls(ManualHemisphereWarp2D.AtlasSide.LEFT).size());
+            assertEquals(4 + controls(session, ManualHemisphereWarp2D.AtlasSide.RIGHT, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size(), warp.manualControls(ManualHemisphereWarp2D.AtlasSide.RIGHT).size());
+            assertEquals(controls(session, ManualHemisphereWarp2D.AtlasSide.LEFT, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size() + controls(session, ManualHemisphereWarp2D.AtlasSide.RIGHT, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size(), panel.canvas().visibleManualWarpControls().size());
             assertTrue(panel.canvas().visibleManualWarpControls().stream()
                     .anyMatch(control -> control.atlasSide()
                             == ManualHemisphereWarp2D.AtlasSide.RIGHT));
@@ -4363,7 +5419,7 @@ class ReviewControllerTest {
                     .anyMatch(control -> control.atlasSide()
                             == ManualHemisphereWarp2D.AtlasSide.LEFT));
             findRadio(panel, "Atlas left").doClick();
-            assertEquals(56, panel.canvas().visibleManualWarpControls().size(),
+            assertEquals(controls(session, ManualHemisphereWarp2D.AtlasSide.LEFT, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size() + controls(session, ManualHemisphereWarp2D.AtlasSide.RIGHT, ManualWarpControlOrigin.REGULAR_INTERIOR_GRID).size(), panel.canvas().visibleManualWarpControls().size(),
                     "command-side selection must not hide the other side");
             assertTrue(session.state().content().activeFitLandmarks()
                     .isEmpty(),
@@ -4376,7 +5432,7 @@ class ReviewControllerTest {
             assertTrue(structure.isEnabled());
             assertTrue(acrossSide.isEnabled(),
                     "regular interior controls do not depend on a structure target");
-            assertEquals(56, warp.controls().size());
+            assertEquals(8 + panel.canvas().visibleManualWarpControls().size(), warp.controls().size());
         });
     }
 
@@ -4606,7 +5662,7 @@ class ReviewControllerTest {
     }
 
     @Test
-    void legacyGenericSimilarityControlsAreNotExposed()
+    void explicitLandmarkModeExposesGuardedSimilarityAndAffineControls()
             throws Exception {
         final AlignmentReviewBasis basis =
                 ReviewPluginFixtures.basis();
@@ -4624,16 +5680,21 @@ class ReviewControllerTest {
             final SwingReviewPanel panel =
                     new SwingReviewPanel(controller);
             controller.attach(panel);
-            assertThrows(IllegalArgumentException.class,
-                    () -> findButton(panel, "Fit similarity (0 points)"));
-            assertThrows(IllegalArgumentException.class,
-                    () -> findButton(panel, "Fit global affine (0 points)"));
+            final JButton similarity = findButton(panel, "Fit similarity (0 points)");
+            final JButton affine = findButton(panel, "Fit global affine (0 points)");
+            assertFalse(visibleWithin(panel, similarity));
+            findNamed(panel, "workflowStep3", JButton.class).doClick();
+            findNamed(panel, "advancedInteriorDisclosure", JToggleButton.class).doClick();
+            findNamed(panel, "landmarksMode", JButton.class).doClick();
+            assertTrue(visibleWithin(panel, similarity)); assertTrue(visibleWithin(panel, affine));
+            assertFalse(similarity.isEnabled()); assertFalse(affine.isEnabled());
+            assertEquals(ReviewCanvas.InteractionTool.LANDMARKS, panel.canvas().interactionTool());
         });
         assertTrue(session.state().content().activeLandmarks().isEmpty());
     }
 
     @Test
-    void legacyGenericLocalWarpControlsAreNotExposed()
+    void explicitLandmarkModeExposesGuardedLocalWarpControls()
             throws Exception {
         final AlignmentReviewBasis basis = ReviewPluginFixtures.basis();
         final AlignmentReviewSession session = new AlignmentReviewSession(basis);
@@ -4647,9 +5708,12 @@ class ReviewControllerTest {
         SwingUtilities.invokeAndWait(() -> {
             final SwingReviewPanel panel = new SwingReviewPanel(controller);
             controller.attach(panel);
-            assertThrows(IllegalArgumentException.class,
-                    () -> findButton(panel,
-                            "Fit generic local warp (0 FIT)"));
+            final JButton fit = findButton(panel, "Fit generic local warp (0 FIT)");
+            assertFalse(visibleWithin(panel, fit));
+            findNamed(panel, "workflowStep3", JButton.class).doClick();
+            findNamed(panel, "advancedInteriorDisclosure", JToggleButton.class).doClick();
+            findNamed(panel, "landmarksMode", JButton.class).doClick();
+            assertTrue(visibleWithin(panel, fit)); assertFalse(fit.isEnabled());
             final JButton clear = findButton(panel, "Clear internal warp");
             assertFalse(clear.isEnabled());
             assertTrue(session.state().content().localWarp().isEmpty());
@@ -5150,6 +6214,14 @@ class ReviewControllerTest {
                         .message().orElse(""));
         controller.applyStructureChanges();
         return identifiers;
+    }
+
+    private static boolean visibleWithin(final Container root, Component child) {
+        while (child != null && child != root) {
+            if (!child.isVisible()) return false;
+            child = child.getParent();
+        }
+        return child == root;
     }
 
     private static JButton findButton(

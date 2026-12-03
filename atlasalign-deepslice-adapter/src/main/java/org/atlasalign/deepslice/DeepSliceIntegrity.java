@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.LinkOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -14,8 +15,12 @@ final class DeepSliceIntegrity {
     }
 
     static String sha256(final Path path) throws IOException {
-        try (InputStream input = Files.newInputStream(path)) {
-            return sha256(input);
+        return sha256(path, new byte[64 * 1024]);
+    }
+
+    static String sha256(final Path path, final byte[] buffer) throws IOException {
+        try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            return sha256(input, buffer);
         }
     }
 
@@ -24,10 +29,9 @@ final class DeepSliceIntegrity {
                 digest().digest(bytes));
     }
 
-    private static String sha256(final InputStream input)
+    private static String sha256(final InputStream input, final byte[] buffer)
             throws IOException {
         final MessageDigest digest = digest();
-        final byte[] buffer = new byte[64 * 1024];
         int count;
         while ((count = input.read(buffer)) >= 0) {
             if (count > 0) {

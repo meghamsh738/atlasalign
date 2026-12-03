@@ -37,6 +37,11 @@ public record AutomaticAlignmentEligibility(
         Objects.requireNonNull(inputProvenance, "inputProvenance");
         Objects.requireNonNull(originalPreview, "originalPreview");
 
+        if (proposal.source() == InitialPlaneSource.HALF_SECTION_ATLAS_MATCH) {
+            return new AutomaticAlignmentEligibility(
+                    AutomaticEligibilityStatus.REVIEW_ONLY,
+                    List.of("The half-section atlas match is a coronal draft. Review the level, placement, and anatomical side."));
+        }
         if (proposal.source() != InitialPlaneSource.LOCAL_DEEPSLICE) {
             return new AutomaticAlignmentEligibility(
                     AutomaticEligibilityStatus.MANUAL_REQUIRED,

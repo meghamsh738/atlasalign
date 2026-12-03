@@ -36,7 +36,9 @@ public record InitialPlaneProposal(
                 && (prediction.isPresent()
                 || fallbackReason.isPresent()
                 || fallbackMessage.isPresent());
-        if (localDeepSlice || manualFallback || manualOnly) {
+        final boolean halfMatch = source == InitialPlaneSource.HALF_SECTION_ATLAS_MATCH
+                && (prediction.isPresent() || fallbackReason.isPresent() || fallbackMessage.isPresent());
+        if (localDeepSlice || manualFallback || manualOnly || halfMatch) {
             throw new IllegalArgumentException(
                     "Initial-plane provenance is inconsistent");
         }
@@ -52,6 +54,11 @@ public record InitialPlaneProposal(
         return new InitialPlaneProposal(
                 fallbackLevel,
                 InitialPlaneSource.MANUAL_ONLY,
+                Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    public static InitialPlaneProposal halfSectionAtlasMatch(final AllenCoronalLevel level) {
+        return new InitialPlaneProposal(level, InitialPlaneSource.HALF_SECTION_ATLAS_MATCH,
                 Optional.empty(), Optional.empty(), Optional.empty());
     }
 

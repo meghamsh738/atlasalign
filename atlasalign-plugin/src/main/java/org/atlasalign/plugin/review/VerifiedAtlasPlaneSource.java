@@ -1,17 +1,21 @@
 package org.atlasalign.plugin.review;
 
 import java.util.Objects;
+import java.util.Optional;
 import org.atlasalign.application.AtlasPlaneTilt;
+import org.atlasalign.application.HalfSectionAtlasMatcher;
+import org.atlasalign.application.SectionGeometry;
 import org.atlasalign.atlas.AtlasCoronalPlane;
 import org.atlasalign.atlas.AtlasObliquePlaneLoader;
 import org.atlasalign.atlas.AtlasVolume;
 import org.atlasalign.atlas.AtlasVolumeLoader;
 import org.atlasalign.atlas.VerifiedAtlas;
+import org.atlasalign.core.BinaryMask;
 
 /**
  * Atlas source used by the review UI. The verified annotation volume is
  * loaded once for fast contour-first browsing. The larger grayscale template
- * is loaded only after an explicit anatomy request.
+ * is retained only after an explicit anatomy request.
  */
 public final class VerifiedAtlasPlaneSource
         implements AtlasPlaneSource, AtlasRegionCatalog {
@@ -53,6 +57,39 @@ public final class VerifiedAtlasPlaneSource
                 request.zeroBasedAnteriorPosteriorIndex(),
                 tilt.sagittalDegrees(),
                 tilt.horizontalDegrees());
+    }
+
+    /** Loads the grayscale atlas only for this match unless already requested for display. */
+    public Optional<HalfSectionAtlasMatcher.Match> matchHalfSection(
+            final float[] preview, final BinaryMask support) {
+        return matchHalfSection(preview, support, Optional.empty());
+    }
+
+    public synchronized Optional<HalfSectionAtlasMatcher.Match> matchHalfSection(
+            final float[] preview, final BinaryMask support,
+            final Optional<SectionGeometry> concordantImageSide) {
+        return new HalfSectionAtlasMatcher().match(preview, support,
+                new java.util.function.IntFunction<HalfSectionAtlasMatcher.AtlasProfile>() {
+                    private AtlasVolume matchVolume = anatomyVolume;
+
+                    @Override
+                    public HalfSectionAtlasMatcher.AtlasProfile apply(final int level) {
+                        if (matchVolume == null) {
+                            if (annotationVolume == null) {
+                                annotationVolume = volumeLoader.loadAnnotations(atlas);
+                            }
+                            matchVolume = volumeLoader.loadTemplate(atlas, annotationVolume);
+                        }
+                        final AtlasCoronalPlane plane = obliqueLoader.load(matchVolume, level, 0, 0);
+                        final int[] labels = plane.annotationId();
+                        final boolean[] mask = new boolean[labels.length];
+                        for (int i = 0; i < labels.length; i++) {
+                            mask[i] = labels[i] != 0;
+                        }
+                        return new HalfSectionAtlasMatcher.AtlasProfile(
+                                BinaryMask.fromBooleans(plane.width(), plane.height(), mask), plane.templateIntensity());
+                    }
+                }, concordantImageSide);
     }
 
     @Override

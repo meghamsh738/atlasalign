@@ -126,9 +126,47 @@ class DeepSliceProcessBridgeTest {
         assertEquals(installed.manifest().asset(
                 DeepSliceAssetRole.MODEL_BACKBONE).sha256(),
                 provenance.backboneWeightSha256());
-        try (var requests = Files.list(
-                temporaryDirectory.resolve("requests"))) {
-            assertFalse(requests.findAny().isPresent());
+        final Path work = temporaryDirectory.resolve("requests");
+        final Path prepared = DeepSliceProcessBridge.preparedPath(work, installed.descriptor());
+        final Path fast = DeepSliceProcessBridge.fastOpeningMarker(
+                installed.root(), work, installed.descriptor());
+        try (var contents = Files.list(work)) {
+            assertEquals(java.util.Set.of(prepared, fast), contents.collect(
+                    java.util.stream.Collectors.toSet()));
+        }
+        final Object originalFile = Files.readAttributes(prepared,
+                java.nio.file.attribute.BasicFileAttributes.class).fileKey();
+        try (var second = bridge(installed, Duration.ofSeconds(5))) {
+            second.prepare();
+        }
+        assertEquals(originalFile, Files.readAttributes(prepared,
+                java.nio.file.attribute.BasicFileAttributes.class).fileKey());
+        Files.writeString(installed.worker(), "# altered");
+        try (var later = bridge(installed, Duration.ofSeconds(5))) {
+            assertEquals(ManualFallbackReason.INSTALLATION_CORRUPT, assertThrows(
+                    DeepSliceUnavailableException.class, () -> later.estimate(input())).reason());
+        }
+        assertFalse(Files.exists(fast));
+
+    }
+
+    @Test
+    void rejectsAnAlteredPreparedCopyEvenIfTheSourceStillMatches() throws Exception {
+        final var installed = DeepSliceTestInstallation.create(
+                temporaryDirectory.resolve("runtime"), SUCCESS_WORKER);
+        final Path work = temporaryDirectory.resolve("requests");
+        final Path prepared = DeepSliceProcessBridge.preparedPath(work, installed.descriptor());
+        try (var first = bridge(installed, Duration.ofSeconds(5))) {
+            first.prepare();
+        }
+        assertFalse(Files.exists(DeepSliceProcessBridge.fastOpeningMarker(
+                installed.root(), work, installed.descriptor())));
+        final Path cachedWorker = prepared.resolve(installed.root().relativize(installed.worker()));
+        assertTrue(cachedWorker.toFile().setWritable(true, true));
+        Files.writeString(cachedWorker, "# altered");
+        try (var next = bridge(installed, Duration.ofSeconds(5))) {
+            assertEquals(ManualFallbackReason.INSTALLATION_CORRUPT, assertThrows(
+                    DeepSliceUnavailableException.class, () -> next.estimate(input())).reason());
         }
     }
 

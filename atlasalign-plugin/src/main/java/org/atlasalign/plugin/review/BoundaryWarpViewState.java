@@ -117,6 +117,54 @@ public record BoundaryWarpViewState(
         return primary.safetyReport();
     }
 
+    /** Safety reports from either drafted side. */
+    public java.util.List<ManualWarpSafetyReport> safetyReports() {
+        return java.util.stream.Stream.of(primary, secondary)
+                .flatMap(side -> side.safetyReport().stream())
+                .toList();
+    }
+
+    public java.util.List<org.atlasalign.application.manual.ManualHemisphereWarp2D.AtlasSide>
+            failedSides() {
+        return java.util.stream.Stream.of(primary, secondary)
+                .filter(side -> side.safetyReport().isPresent())
+                .map(side -> side.safetyReport().orElseThrow().affectedSide()
+                        .or(() -> side.draft().map(
+                                BoundaryWarpRequest::targetSide)).orElse(null))
+                .filter(Objects::nonNull)
+                .distinct()
+                .sorted()
+                .toList();
+    }
+
+    /** True only when every side in this draft has a current, accepted preview candidate. */
+    public boolean completePreview() {
+        final java.util.List<BoundaryWarpSideState> draftedSides =
+                java.util.stream.Stream.of(primary, secondary)
+                        .filter(side -> side.draft().isPresent())
+                        .toList();
+        final boolean bilateralSection = draftedSides.stream()
+                .flatMap(side -> side.draft().stream())
+                .anyMatch(request -> request.sectionMode()
+                        != org.atlasalign.application.ReviewSectionMode.HALF);
+        final boolean hasBothAtlasSides = draftedSides.stream()
+                .flatMap(side -> side.draft().stream())
+                .map(BoundaryWarpRequest::targetSide)
+                .distinct()
+                .count() == 2;
+        return !loading && !draftedSides.isEmpty()
+                && !previewFailed()
+                && (!bilateralSection || hasBothAtlasSides)
+                && draftedSides.stream().allMatch(side -> !side.dirty()
+                        && side.candidate().isPresent()
+                        && side.safetyReport().isEmpty());
+    }
+
+    /** A measured or unmeasured safety failure on any side blocks the combined preview. */
+    public boolean previewFailed() {
+        return !loading && !safetyReports().isEmpty();
+    }
+
     public boolean dirty() {
         return primary.dirty();
     }

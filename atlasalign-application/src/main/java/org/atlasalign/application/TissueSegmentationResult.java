@@ -1,5 +1,6 @@
 package org.atlasalign.application;
 
+import java.util.ArrayList;
 import java.util.Objects;
 import java.util.List;
 import org.atlasalign.core.BinaryMask;
@@ -24,6 +25,11 @@ public record TissueSegmentationResult(
         BinaryMask supportMask,
         TissueSupportDetectionMethod supportDetectionMethod) {
 
+    private static final String UNCERTAIN_HALF_GEOMETRY =
+            "The section outline was classified as partial or damaged before atlas matching. Inspect the tissue extent and any tears.";
+    private static final String PROVISIONAL_HALF_GEOMETRY =
+            "The primary stain shape was uncertain. The recovered fluorescence outline suggests one image half. Review the supplied atlas level and the visible tissue extent.";
+
     public TissueSegmentationResult(
             final BinaryMask mask,
             final TissuePolarity polarity,
@@ -44,6 +50,55 @@ public record TissueSegmentationResult(
                 percentileWindowFallback, candidateScore, candidates,
                 auditNotes, mask,
                 TissueSupportDetectionMethod.SEGMENTATION_MASK);
+    }
+
+    /** A display and placement outline. Primary stain measurements keep their original identity. */
+    public TissueSegmentationResult withPaleSectionOutline(final BinaryMask outline) {
+        return new TissueSegmentationResult(mask, polarity, threshold, foregroundFraction,
+                largestComponentFraction, borderForegroundFraction, method, histogramLowerBound,
+                histogramUpperBound, percentileWindowFallback, candidateScore, candidates, auditNotes,
+                outline, TissueSupportDetectionMethod.PALE_BRIGHTFIELD_OUTLINE);
+    }
+
+    /** Replaces only the editable placement outline; the evidence-bearing segmentation stays fixed. */
+    public TissueSegmentationResult withRecoveredSupportMask(final BinaryMask outline) {
+        return new TissueSegmentationResult(mask, polarity, threshold, foregroundFraction,
+                largestComponentFraction, borderForegroundFraction, method, histogramLowerBound,
+                histogramUpperBound, percentileWindowFallback, candidateScore, candidates, auditNotes,
+                outline, TissueSupportDetectionMethod.BACKGROUND_NOISE_ENVELOPE);
+    }
+
+    /** Stores a fluorescence outline used by a draft half-section match. */
+    public TissueSegmentationResult withLowSignalSectionEnvelope(final BinaryMask outline) {
+        return new TissueSegmentationResult(mask, polarity, threshold, foregroundFraction,
+                largestComponentFraction, borderForegroundFraction, method, histogramLowerBound,
+                histogramUpperBound, percentileWindowFallback, candidateScore, candidates, auditNotes,
+                outline, TissueSupportDetectionMethod.FLUORESCENCE_LOW_SIGNAL_OUTLINE);
+    }
+
+    /** Retains the pre-match geometry caution when the atlas draft proposes one image side. */
+    public TissueSegmentationResult withHalfAtlasGeometryAudit(final SectionGeometry observedGeometry) {
+        if (observedGeometry != SectionGeometry.PARTIAL_OR_DAMAGED || halfAtlasGeometryWasUncertain()) {
+            return this;
+        }
+        return withAuditNote(UNCERTAIN_HALF_GEOMETRY);
+    }
+
+    public TissueSegmentationResult withProvisionalHalfOutlineAudit() {
+        return auditNotes.contains(PROVISIONAL_HALF_GEOMETRY) ? this : withAuditNote(PROVISIONAL_HALF_GEOMETRY);
+    }
+
+    private TissueSegmentationResult withAuditNote(final String note) {
+        final var notes = new ArrayList<>(auditNotes);
+        notes.add(note);
+        return new TissueSegmentationResult(mask, polarity, threshold, foregroundFraction,
+                largestComponentFraction, borderForegroundFraction, method, histogramLowerBound,
+                histogramUpperBound, percentileWindowFallback, candidateScore, candidates, notes,
+                supportMask, supportDetectionMethod);
+    }
+
+    public boolean halfAtlasGeometryWasUncertain() {
+        return auditNotes.contains(UNCERTAIN_HALF_GEOMETRY) || auditNotes.contains(PROVISIONAL_HALF_GEOMETRY);
     }
 
     public TissueSegmentationResult {

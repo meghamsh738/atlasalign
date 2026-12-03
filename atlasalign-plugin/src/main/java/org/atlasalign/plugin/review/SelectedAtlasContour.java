@@ -24,6 +24,18 @@ import org.atlasalign.core.Point2D;
  */
 public final class SelectedAtlasContour {
 
+    /** One exact raster boundary. Outer components and holes remain distinct. */
+    public record BoundaryRing(List<Point2D> vertices, boolean hole,
+            double signedArea) {
+        public BoundaryRing {
+            vertices = List.copyOf(Objects.requireNonNull(vertices, "vertices"));
+            if (vertices.size() < 4 || !Double.isFinite(signedArea)
+                    || signedArea == 0.0) {
+                throw new IllegalArgumentException("Atlas boundary ring is degenerate");
+            }
+        }
+    }
+
     private final SelectedAtlasRegion region;
     private final int width;
     private final int height;
@@ -91,6 +103,25 @@ public final class SelectedAtlasContour {
         return new SelectedAtlasContour(
                 region, width, height, boundary, count, boundaryPoints,
                 extractExteriorLoops(selected, width, height));
+    }
+
+    /**
+     * Traces every exterior and hole ring in a binary atlas-label mask.
+     * Rings follow pixel-cell edges in atlas pixel-centre coordinates; outer
+     * rings are returned first, followed by holes, with deterministic order.
+     */
+    public static List<BoundaryRing> traceBoundaryRings(
+            final boolean[] selected, final int width, final int height) {
+        Objects.requireNonNull(selected, "selected");
+        if (width <= 0 || height <= 0
+                || selected.length != Math.multiplyExact(width, height)) {
+            throw new IllegalArgumentException("Atlas mask dimensions do not match its pixels");
+        }
+        return extractExteriorLoops(selected, width, height, true).stream()
+                .map(loop -> {
+                    final double area = signedArea(loop);
+                    return new BoundaryRing(loop, area < 0.0, area);
+                }).toList();
     }
 
     public SelectedAtlasRegion region() {
@@ -479,6 +510,19 @@ public final class SelectedAtlasContour {
             final boolean[] selected,
             final int width,
             final int height) {
+        return extractExteriorLoops(selected, width, height, false);
+    }
+
+    /**
+     * Package-level access to the complete selected-label boundary. With
+     * {@code includeHoles}, clockwise exterior rings retain their existing
+     * ordering and interior rings follow them in descending area order.
+     */
+    static List<List<Point2D>> extractExteriorLoops(
+            final boolean[] selected,
+            final int width,
+            final int height,
+            final boolean includeHoles) {
         final List<GridEdge> edges = new ArrayList<>();
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
@@ -557,7 +601,7 @@ public final class SelectedAtlasContour {
                 }
             } while (!current.equals(start));
             final long doubleArea = signedDoubleArea(loop);
-            if (doubleArea > 0) {
+            if (doubleArea > 0 || includeHoles && doubleArea < 0) {
                 final List<GridVertex> simplified = simplifyCollinear(loop);
                 if (simplified.size() >= 4) {
                     exterior.add(new ExteriorLoop(doubleArea,
@@ -565,12 +609,28 @@ public final class SelectedAtlasContour {
                 }
             }
         }
-        exterior.sort((first, second) -> {
-            final int area = Long.compare(
-                    second.doubleArea(), first.doubleArea());
-            return area != 0 ? area
-                    : compareCanonical(first.vertices(), second.vertices());
-        });
+        if (includeHoles) {
+            exterior.sort((first, second) -> {
+                final int type = Boolean.compare(
+                        first.doubleArea() < 0, second.doubleArea() < 0);
+                if (type != 0) return type;
+                final int area = Long.compare(
+                        Math.abs(second.doubleArea()),
+                        Math.abs(first.doubleArea()));
+                return area != 0 ? area
+                        : compareCanonical(first.vertices(),
+                                second.vertices());
+            });
+        } else {
+            // Keep historical exterior-only ordering and serialization stable.
+            exterior.sort((first, second) -> {
+                final int area = Long.compare(
+                        second.doubleArea(), first.doubleArea());
+                return area != 0 ? area
+                        : compareCanonical(first.vertices(),
+                                second.vertices());
+            });
+        }
         return exterior.stream().map(value -> value.vertices().stream()
                         .map(vertex -> new Point2D(
                                 vertex.x() / 2.0, vertex.y() / 2.0))
@@ -605,6 +665,16 @@ public final class SelectedAtlasContour {
                     - (long) next.x() * current.y();
         }
         return twiceArea;
+    }
+
+    private static double signedArea(final List<Point2D> loop) {
+        double twiceArea = 0.0;
+        for (int index = 0; index < loop.size(); index++) {
+            final Point2D current = loop.get(index);
+            final Point2D next = loop.get((index + 1) % loop.size());
+            twiceArea += current.x() * next.y() - next.x() * current.y();
+        }
+        return twiceArea * 0.5;
     }
 
     private static List<GridVertex> simplifyCollinear(

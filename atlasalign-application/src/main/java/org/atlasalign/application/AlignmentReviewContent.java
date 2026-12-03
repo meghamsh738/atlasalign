@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import org.atlasalign.application.manual.StackedPieceTransform2D;
 import org.atlasalign.application.manual.BoundaryAuthoritativeTransform2D;
 import org.atlasalign.application.manual.ManualHemisphereWarp2D;
 import org.atlasalign.application.manual.ManualSidePlacement2D;
@@ -32,7 +33,47 @@ public record AlignmentReviewContent(
         Optional<ConstrainedLocalWarp2D> localWarp,
         Optional<ReviewedTissueSupport> reviewedTissueSupport,
         boolean tissueClippingEnabled,
-        HalfAtlasCoverage halfAtlasCoverage) {
+        HalfAtlasCoverage halfAtlasCoverage,
+        SetupPlacementMode setupPlacementMode) {
+
+    public boolean hasStackedPieceFit() {
+        return outlineWarp.orElse(null) instanceof StackedPieceTransform2D;
+    }
+
+    /** Compatibility constructor: loading old content never opts into refitting. */
+    public AlignmentReviewContent(
+            final AllenCoronalLevel coronalLevel,
+            final AtlasPlaneTilt atlasPlaneTilt,
+            final ReviewWorkflowMode workflowMode,
+            final AtlasOrientation orientation,
+            final ObservedAnatomicalHemisphere observedHemisphere,
+            final ReviewSectionMode reviewSectionMode,
+            final ManualSidePlacement2D manualSidePlacement,
+            final AffineTransform2D manualPreviewAdjustment,
+            final Optional<ReviewedOutlineTransform2D> outlineWarp,
+            final boolean outlineAnchorsConfirmed,
+            final AffineTransform2D postOutlinePreviewAdjustment,
+            final Optional<ManualHemisphereWarp2D> hemisphereWarp,
+            final List<LandmarkPair> landmarks,
+            final Optional<ConstrainedLocalWarp2D> localWarp,
+            final Optional<ReviewedTissueSupport> reviewedTissueSupport,
+            final boolean tissueClippingEnabled,
+            final HalfAtlasCoverage halfAtlasCoverage) {
+        this(coronalLevel, atlasPlaneTilt, workflowMode, orientation, observedHemisphere, reviewSectionMode, manualSidePlacement, manualPreviewAdjustment, outlineWarp, outlineAnchorsConfirmed, postOutlinePreviewAdjustment, hemisphereWarp, landmarks, localWarp, reviewedTissueSupport, tissueClippingEnabled, halfAtlasCoverage, SetupPlacementMode.PRESERVED);
+    }
+
+    public AlignmentReviewContent withSetupPlacementMode(final SetupPlacementMode mode) {
+        return new AlignmentReviewContent(coronalLevel, atlasPlaneTilt, workflowMode, orientation, observedHemisphere, reviewSectionMode, manualSidePlacement, manualPreviewAdjustment, outlineWarp, outlineAnchorsConfirmed, postOutlinePreviewAdjustment, hemisphereWarp, landmarks, localWarp, reviewedTissueSupport, tissueClippingEnabled, halfAtlasCoverage, mode);
+    }
+
+    /** Persisted boundary constraints also lock a current outline when Border was skipped. */
+    public boolean outerBorderLocked() {
+        return outlineWarp.orElse(null) instanceof BoundaryAuthoritativeTransform2D
+                || hemisphereWarp.map(warp -> !warp.constraints().boundaryAnchors().isEmpty()
+                        || warp.controls().stream().anyMatch(c -> c.origin()
+                                == org.atlasalign.application.manual.ManualWarpControlOrigin.ATLAS_TISSUE_BOUNDARY_PAIR))
+                        .orElse(false);
+    }
 
     /**
      * Compatibility constructor for content created before Half-side
@@ -245,6 +286,7 @@ public record AlignmentReviewContent(
     }
 
     public AlignmentReviewContent {
+        setupPlacementMode = Objects.requireNonNull(setupPlacementMode, "setupPlacementMode");
         coronalLevel = Objects.requireNonNull(
                 coronalLevel, "coronalLevel");
         atlasPlaneTilt = Objects.requireNonNull(
@@ -303,7 +345,7 @@ public record AlignmentReviewContent(
             throw new IllegalArgumentException(
                     "A post-outline adjustment requires an outline warp");
         }
-        if (outlineWarp.isPresent() != outlineAnchorsConfirmed) {
+        if (outlineWarp.filter(w -> !(w instanceof StackedPieceTransform2D)).isPresent() != outlineAnchorsConfirmed) {
             throw new IllegalArgumentException(
                     "An outline warp requires explicit semantic-anchor confirmation");
         }
@@ -403,7 +445,7 @@ public record AlignmentReviewContent(
                 manualPreviewAdjustment, outlineWarp,
                 outlineAnchorsConfirmed, postOutlinePreviewAdjustment,
                 checked, landmarks, localWarp, reviewedTissueSupport,
-                tissueClippingEnabled, halfAtlasCoverage);
+                tissueClippingEnabled, halfAtlasCoverage, setupPlacementMode);
     }
 
     public static AffineTransform2D identityPreviewAdjustment() {

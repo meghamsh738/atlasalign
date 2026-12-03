@@ -14,7 +14,16 @@ import org.atlasalign.core.Point2D;
  */
 public record ManualSidePlacement2D(
         AffineTransform2D atlasLeft,
-        AffineTransform2D atlasRight) {
+        AffineTransform2D atlasRight,
+        boolean flexibleAffine) {
+
+    public ManualSidePlacement2D(final AffineTransform2D atlasLeft, final AffineTransform2D atlasRight) {
+        this(atlasLeft, atlasRight, false);
+    }
+
+    public ManualSidePlacement2D withFlexibleAffine() {
+        return new ManualSidePlacement2D(atlasLeft, atlasRight, true);
+    }
 
     private static final double MINIMUM_DETERMINANT = 0.20;
     private static final double MINIMUM_SCALE = 0.30;
@@ -22,8 +31,8 @@ public record ManualSidePlacement2D(
     private static final double MAXIMUM_ANISOTROPY = 3.0;
 
     public ManualSidePlacement2D {
-        atlasLeft = requirePreviewTransform(atlasLeft, "atlasLeft");
-        atlasRight = requirePreviewTransform(atlasRight, "atlasRight");
+        atlasLeft = requirePreviewTransform(atlasLeft, "atlasLeft", flexibleAffine);
+        atlasRight = requirePreviewTransform(atlasRight, "atlasRight", flexibleAffine);
     }
 
     public static ManualSidePlacement2D identity() {
@@ -55,10 +64,10 @@ public record ManualSidePlacement2D(
             final ManualHemisphereWarp2D.AtlasSide side,
             final AffineTransform2D transform) {
         final AffineTransform2D checked = requirePreviewTransform(
-                transform, "transform");
+                transform, "transform", flexibleAffine);
         return side == ManualHemisphereWarp2D.AtlasSide.LEFT
-                ? new ManualSidePlacement2D(checked, atlasRight)
-                : new ManualSidePlacement2D(atlasLeft, checked);
+                ? new ManualSidePlacement2D(checked, atlasRight, flexibleAffine)
+                : new ManualSidePlacement2D(atlasLeft, checked, flexibleAffine);
     }
 
     public boolean isIdentity() {
@@ -75,7 +84,7 @@ public record ManualSidePlacement2D(
 
     private static AffineTransform2D requirePreviewTransform(
             final AffineTransform2D transform,
-            final String name) {
+            final String name, final boolean flexible) {
         final AffineTransform2D checked = Objects.requireNonNull(
                 transform, name);
         if (checked.sourceSpace() != CoordinateSpace2D.PREVIEW_PIXEL
@@ -83,6 +92,11 @@ public record ManualSidePlacement2D(
                 != CoordinateSpace2D.PREVIEW_PIXEL) {
             throw new IllegalArgumentException(
                     "Manual side placement must be an orientation-preserving preview-space transform");
+        }
+        if (flexible) {
+            if (checked.determinant() <= 0) throw new IllegalArgumentException("Setup placement must preserve orientation");
+            checked.inverse();
+            return checked;
         }
         final double firstSquared = checked.m00() * checked.m00()
                 + checked.m10() * checked.m10();

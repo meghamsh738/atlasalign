@@ -18,6 +18,39 @@ class ManualBoundaryWarpReviewEditTest {
     private static final String INPUT_HASH = "b".repeat(64);
 
     @Test
+    void includedBorderControlsCannotBeUnanchored() {
+        final var session =
+                new AlignmentReviewSession(ReviewTestFixtures.basis(SectionGeometry.FULL));
+        final var controls = borderControls();
+        final var before = session.state();
+        final var field =
+                ManualHemisphereWarp2D.fitConstrained(
+                        java.util.Optional.empty(),
+                        controls,
+                        new org.atlasalign.application.manual.ManualWarpConstraints(
+                                java.util.Set.of(), List.of(), java.util.Set.of()),
+                        before.content().orientation(),
+                        before.content().reviewSectionMode(),
+                        new ManualHemisphereWarp2D.MidlineSegment(
+                                new Point2D(49.5, 0), new Point2D(49.5, 79)),
+                        100,
+                        80);
+        org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        session.apply(
+                                new ReviewEdit.ApplyManualBoundaryWarp(
+                                        ManualHemisphereWarp2D.AtlasSide.LEFT,
+                                        BoundaryWarpSolver.GROUP_ID,
+                                        controls,
+                                        ManualWarpPrecondition.capture(before),
+                                        field,
+                                        field.algorithmRevision(),
+                                        INPUT_HASH)));
+        assertEquals(before, session.state());
+    }
+
+    @Test
     void appliedBorderGroupIsOneManualOnlyRevisionWithExactUndoRedo() {
         final AlignmentReviewBasis basis = ReviewTestFixtures.basis(
                 SectionGeometry.FULL);
@@ -95,6 +128,32 @@ class ManualBoundaryWarpReviewEditTest {
 
         assertEquals(changed, session.state().content());
         assertEquals(auditSize, session.auditTrail().size());
+    }
+
+    @Test
+    void eitherSideFailureLeavesCompoundApplyWithoutHistoryOrPartialInstallation() {
+        final var session = new AlignmentReviewSession(ReviewTestFixtures.basis(SectionGeometry.FULL));
+        final var before = session.state();
+        final var left = borderControls();
+        final var right = left.stream().map(control -> new ManualWarpControl("right-" + control.id(),
+                ManualHemisphereWarp2D.AtlasSide.RIGHT, control.origin(), control.groupId(),
+                new Point2D(99 - control.sourcePoint().x(), control.sourcePoint().y()),
+                new Point2D(99 - control.targetPoint().x(), control.targetPoint().y()))).toList();
+        final var midline = new ManualHemisphereWarp2D.MidlineSegment(new Point2D(49.5, 0), new Point2D(49.5, 79));
+        final var leftWarp = ManualHemisphereWarp2D.fit(left, before.content().orientation(), ReviewSectionMode.FULL, midline, 100, 80);
+        final var rightWarp = ManualHemisphereWarp2D.fit(right, before.content().orientation(), ReviewSectionMode.FULL, midline, 100, 80);
+        final var precondition = ManualWarpPrecondition.capture(before);
+        final var first = new ReviewEdit.ApplyManualBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.LEFT,
+                BoundaryWarpSolver.GROUP_ID, left, precondition, leftWarp, BoundaryWarpSolver.SOLVER_REVISION, INPUT_HASH);
+        final var second = new ReviewEdit.ApplyManualBoundaryWarp(ManualHemisphereWarp2D.AtlasSide.RIGHT,
+                BoundaryWarpSolver.GROUP_ID, right, precondition, rightWarp, BoundaryWarpSolver.SOLVER_REVISION, INPUT_HASH);
+        // First reduction succeeds locally; second intentionally has the unstaged precondition.
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> first.apply(before.content(), before.basis()));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> session.apply(new ReviewEdit.ApplyManualBoundaryWarps(List.of(first, second))));
+        assertEquals(before, session.state());
+        assertTrue(session.auditTrail().isEmpty());
+        assertFalse(session.undo());
     }
 
     private static List<ManualWarpControl> borderControls() {

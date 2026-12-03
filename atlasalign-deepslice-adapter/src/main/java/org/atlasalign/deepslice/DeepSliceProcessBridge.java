@@ -13,14 +13,18 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
+import java.nio.file.FileVisitResult;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.LinkOption;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
@@ -65,6 +69,7 @@ public final class DeepSliceProcessBridge
     private final Duration timeout;
     private final Path temporaryBase;
     private VerifiedRuntimeSnapshot verifiedSnapshot;
+    private static final long DEFAULT_WAIT_NANOS = Duration.ofSeconds(30).toNanos();
 
     DeepSliceProcessBridge(
             final Path installationDirectory,
@@ -116,10 +121,11 @@ public final class DeepSliceProcessBridge
         if (Math.multiplyExact(input.width(), input.height()) > MAX_PIXELS) {
             throw invalidOutput("DeepSlice input is too large", null);
         }
-        final VerifiedRuntimeSnapshot verified =
-                verifiedSnapshot();
+        final long started = System.nanoTime();
+        boolean succeeded = false;
         Path requestDirectory = null;
         try {
+            final VerifiedRuntimeSnapshot verified = verifiedSnapshot();
             requestDirectory = createPrivateRequestDirectory();
             final String requestId = UUID.randomUUID().toString();
             final Path pixelsPath = requestDirectory.resolve("pixels.f32le");
@@ -154,11 +160,13 @@ public final class DeepSliceProcessBridge
             final WorkerResponse response = readResponse(responsePath);
             validateResponse(response, request);
             verifySnapshot();
-            return DeepSlicePlanePrediction.fromWorkerVectors(
+            final DeepSlicePlanePrediction prediction = DeepSlicePlanePrediction.fromWorkerVectors(
                     DeepSliceOuv.fromList(response.primaryOuv()),
                     DeepSliceOuv.fromList(response.secondaryOuv()),
                     DeepSliceOuv.fromList(response.ensembleOuv()),
                     verified.provenance());
+            succeeded = true;
+            return prediction;
         } catch (final DeepSliceUnavailableException error) {
             throw error;
         } catch (final DeepSliceAdapterException error) {
@@ -170,6 +178,7 @@ public final class DeepSliceProcessBridge
                     "DeepSlice request or response was invalid", error);
         } finally {
             deleteRequestDirectory(requestDirectory);
+            recordOpeningSpeed(succeeded && System.nanoTime() - started <= DEFAULT_WAIT_NANOS);
         }
     }
 
@@ -180,28 +189,79 @@ public final class DeepSliceProcessBridge
         }
         final VerifiedDeepSliceInstallation source =
                 verifyInstallation(installationDirectory);
-        Path snapshot = null;
+        Path staging = null;
         try {
             Files.createDirectories(temporaryBase);
-            snapshot = Files.createTempDirectory(
-                    temporaryBase.toRealPath(),
-                    "atlasalign-deepslice-runtime-");
-            copyInstallation(source.root(), snapshot);
-            verifyInstallation(installationDirectory);
-            final VerifiedDeepSliceInstallation verifiedInstallation =
-                    verifyInstallation(snapshot);
-            makeReadOnly(snapshot);
-            verifiedSnapshot = new VerifiedRuntimeSnapshot(
-                    verifiedInstallation,
+            final Path work = temporaryBase.toRealPath();
+            if (work.startsWith(source.root())) {
+                throw new IOException("Choose a work directory outside the installed runtime");
+            }
+            final Path snapshot = preparedPath(work, descriptor);
+            if (!Files.exists(snapshot, LinkOption.NOFOLLOW_LINKS)) {
+                staging = Files.createTempDirectory(work, "atlasalign-deepslice-runtime-");
+                copyInstallation(source.root(), staging);
+                verifyInstallation(source.root());
+                verifyInstallation(staging);
+                makeReadOnly(staging);
+                try {
+                    Files.move(staging, snapshot, StandardCopyOption.ATOMIC_MOVE);
+                    staging = null;
+                } catch (final IOException race) {
+                    // A concurrent preparation can publish its complete copy first.
+                    if (!Files.isDirectory(snapshot, LinkOption.NOFOLLOW_LINKS)) {
+                        throw race;
+                    }
+                }
+            }
+            if (snapshot.getFileSystem().supportedFileAttributeViews().contains("posix")
+                    && !Files.getPosixFilePermissions(snapshot, LinkOption.NOFOLLOW_LINKS)
+                            .equals(PosixFilePermissions.fromString("r-x------"))) {
+                throw new IOException("The prepared runtime directory must be private and read-only");
+            }
+            // Every opening verifies both the configured installation and the
+            // prepared copy. After the worker exits its copy is verified again.
+            verifiedSnapshot = new VerifiedRuntimeSnapshot(verifyInstallation(snapshot),
                     runtimeProvenance(source));
             return verifiedSnapshot;
         } catch (final IOException | DeepSliceAdapterException error) {
-            deleteRequestDirectory(snapshot);
-            throw unavailable(
-                    ManualFallbackReason.INSTALLATION_CORRUPT,
-                    "Could not create a private verified runtime snapshot",
-                    error);
+            throw unavailable(ManualFallbackReason.INSTALLATION_CORRUPT,
+                    "Could not prepare the verified local DeepSlice runtime", error);
+        } finally {
+            deleteRequestDirectory(staging);
         }
+    }
+
+    static Path preparedPath(final Path work, final DeepSliceReleaseDescriptor release) {
+        return work.resolve("atlasalign-model-" + release.manifestSha256());
+    }
+
+    static Path fastOpeningMarker(final Path source, final Path work,
+            final DeepSliceReleaseDescriptor release) {
+        final String key = release.manifestSha256() + "\n" + source.toAbsolutePath().normalize();
+        return work.resolve("atlasalign-fast-" + DeepSliceIntegrity.sha256(
+                key.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    // This empty marker is only a checkbox preference. It contains no image data
+    // and never waives an integrity check or selects a worker executable.
+    private void recordOpeningSpeed(final boolean fast) {
+        final Path marker = fastOpeningMarker(installationDirectory, temporaryBase, descriptor);
+        try {
+            if (fast) {
+                if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.createFile(marker);
+                }
+            } else {
+                Files.deleteIfExists(marker);
+            }
+        } catch (final IOException ignored) {
+            // A read-only or concurrently updated preference cannot invalidate a prediction.
+        }
+    }
+
+    /** Prepares and verifies just the model files; no image is needed. */
+    public void prepare() throws DeepSliceUnavailableException {
+        verifiedSnapshot();
     }
 
     private VerifiedRuntimeSnapshot verifySnapshot()
@@ -253,6 +313,27 @@ public final class DeepSliceProcessBridge
     private static void copyInstallation(
             final Path source,
             final Path destination) throws IOException {
+        // macOS cp uses independent copy-on-write clones on APFS and falls
+        // back to copying bytes across volumes. The private root stays 0700.
+        if (System.getProperty("os.name", "").equals("Mac OS X")) {
+            final List<String> command = new ArrayList<>(List.of("/bin/cp", "-cRP"));
+            try (var children = Files.list(source)) {
+                children.forEach(child -> command.add(child.toString()));
+            }
+            command.add(destination.toString());
+            final Process copy = new ProcessBuilder(command)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            try {
+                if (copy.waitFor() != 0) {
+                    throw new IOException("Could not copy the DeepSlice installation");
+                }
+            } catch (final InterruptedException interrupted) {
+                destroyProcessTreeAndAwait(copy);
+                Thread.currentThread().interrupt();
+                throw new IOException("DeepSlice runtime copy interrupted", interrupted);
+            }
+            return;
+        }
         try (var paths = Files.walk(source)) {
             for (final Path path : paths.toList()) {
                 if (Files.isSymbolicLink(path)) {
@@ -347,7 +428,7 @@ public final class DeepSliceProcessBridge
                 Math.multiplyExact(input.width(), input.height())];
         for (int y = 0; y < input.height(); y++) {
             for (int x = 0; x < input.width(); x++) {
-                if (input.syntheticTissueMask().contains(x, y)) {
+                if (input.syntheticPixelMask().contains(x, y)) {
                     mask[y * input.width() + x] = 1;
                 }
             }
@@ -368,7 +449,7 @@ public final class DeepSliceProcessBridge
                 "--response",
                 response.toString());
         final List<String> command =
-                networkIsolation.isolate(workerCommand);
+                networkIsolation.isolate(workerCommand, installation.root());
         if (command.isEmpty() || command.stream().anyMatch(
                 value -> value == null || value.isBlank())) {
             throw unavailable(
@@ -566,17 +647,37 @@ public final class DeepSliceProcessBridge
                 directory, LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
-        try (var paths = Files.walk(directory)) {
-            paths.forEach(path -> path.toFile().setWritable(true, true));
-        } catch (final IOException ignored) {
-            // Best effort before deletion.
-        }
-        try (var paths = Files.walk(directory)) {
-            paths.sorted(Comparator.reverseOrder()).forEach(path -> {
-                try {
-                    Files.deleteIfExists(path);
-                } catch (final IOException ignored) {
-                    // Best-effort cleanup after a contained request.
+        try {
+            Files.walkFileTree(directory, new SimpleFileVisitor<>() {
+                @Override public FileVisitResult preVisitDirectory(
+                        final Path path, final BasicFileAttributes attributes) {
+                    path.toFile().setWritable(true, true);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFile(
+                        final Path path, final BasicFileAttributes attributes) throws IOException {
+                    // On POSIX, unlink only needs a writable parent. Other
+                    // filesystems can require clearing the file's read-only flag.
+                    try {
+                        Files.delete(path);
+                    } catch (final java.nio.file.AccessDeniedException denied) {
+                        if (!attributes.isRegularFile()) {
+                            throw denied;
+                        }
+                        path.toFile().setWritable(true, true);
+                        Files.delete(path);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult postVisitDirectory(
+                        final Path path, final IOException error) throws IOException {
+                    if (error != null) {
+                        throw error;
+                    }
+                    Files.delete(path);
+                    return FileVisitResult.CONTINUE;
                 }
             });
         } catch (final IOException ignored) {
@@ -586,8 +687,6 @@ public final class DeepSliceProcessBridge
 
     @Override
     public synchronized void close() {
-        deleteRequestDirectory(verifiedSnapshot == null ? null
-                : verifiedSnapshot.installation().root());
         verifiedSnapshot = null;
     }
 

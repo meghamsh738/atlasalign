@@ -13,6 +13,7 @@ import org.atlasalign.application.manual.BoundaryAuthoritativeTransform2D;
 import org.atlasalign.application.manual.ManualOutlineWarp2D;
 import org.atlasalign.application.manual.MonotoneBoundary2D;
 import org.atlasalign.application.manual.ReviewedOutlineTransform2D;
+import org.atlasalign.application.manual.StackedPieceTransform2D;
 import org.atlasalign.core.AffineTransform2D;
 import org.atlasalign.core.CoordinateSpace2D;
 import org.atlasalign.core.Point2D;
@@ -26,7 +27,8 @@ class GuidedManualStartingPlaneReviewEditTest {
         final Set<Class<?>> permitted = Set.copyOf(Arrays.asList(
                 ReviewedOutlineTransform2D.class.getPermittedSubclasses()));
         assertEquals(Set.of(ManualOutlineWarp2D.class,
-                        BoundaryAuthoritativeTransform2D.class),
+                        BoundaryAuthoritativeTransform2D.class,
+                        StackedPieceTransform2D.class),
                 permitted);
     }
 

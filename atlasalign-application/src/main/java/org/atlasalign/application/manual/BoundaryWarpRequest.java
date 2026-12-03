@@ -9,6 +9,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.LinkedHashMap;
 import org.atlasalign.application.AtlasOrientation;
 import org.atlasalign.application.ManualWarpPrecondition;
 import org.atlasalign.application.ReviewSectionMode;
@@ -31,7 +32,9 @@ public record BoundaryWarpRequest(
         int previewHeight,
         ManualWarpPrecondition precondition,
         String sourceHash,
-        String atlasHash) {
+        String atlasHash,
+        List<BoundaryExteriorArc> exteriorArcs,
+        Map<String, String> matchArcIds) {
 
     public BoundaryWarpRequest {
         if (contentRevision < 0 || previewWidth <= 1 || previewHeight <= 1) {
@@ -47,6 +50,22 @@ public record BoundaryWarpRequest(
         sectionMode = Objects.requireNonNull(sectionMode, "sectionMode");
         atlasBoundary = List.copyOf(Objects.requireNonNull(
                 atlasBoundary, "atlasBoundary"));
+        exteriorArcs = List.copyOf(Objects.requireNonNull(
+                exteriorArcs, "exteriorArcs"));
+        if (exteriorArcs.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "A manual boundary request requires at least one exterior arc");
+        }
+        final HashSet<String> arcIdentifiers = new HashSet<>();
+        if (exteriorArcs.stream().anyMatch(arc -> arc == null
+                || !arcIdentifiers.add(arc.id()))) {
+            throw new IllegalArgumentException(
+                    "Exterior arcs require unique non-null ids");
+        }
+        if (!matchesLegacyFlat(atlasBoundary, exteriorArcs)) {
+            throw new IllegalArgumentException(
+                    "The flat atlas boundary must preserve the ordered exterior arc samples");
+        }
         tissueBoundary = List.copyOf(Objects.requireNonNull(
                 tissueBoundary, "tissueBoundary"));
         matches = List.copyOf(Objects.requireNonNull(matches, "matches"));
@@ -83,6 +102,71 @@ public record BoundaryWarpRequest(
             throw new IllegalArgumentException(
                     "Prior manual-warp controls must exactly match the prior field");
         }
+        matchArcIds = Map.copyOf(Objects.requireNonNull(
+                matchArcIds, "matchArcIds"));
+        final HashSet<String> mappedMatchIds = new HashSet<>();
+        if (matchArcIds.size() != matches.size()
+                || matchArcIds.entrySet().stream().anyMatch(entry ->
+                        entry.getKey() == null || entry.getValue() == null
+                                || !identifiers.contains(entry.getKey())
+                                || !arcIdentifiers.contains(entry.getValue())
+                                || !mappedMatchIds.add(entry.getKey()))) {
+            throw new IllegalArgumentException(
+                    "Every boundary match must map to exactly one known exterior arc");
+        }
+    }
+
+    /** Compatibility constructor for the historical flat-boundary shape. */
+    public BoundaryWarpRequest(
+            final long contentRevision,
+            final ManualHemisphereWarp2D.AtlasSide targetSide,
+            final AtlasOrientation orientation,
+            final ReviewSectionMode sectionMode,
+            final List<BoundaryFitSample> atlasBoundary,
+            final List<BoundaryFitSample> tissueBoundary,
+            final List<BoundaryFitMatch> matches,
+            final List<BoundaryWarpBaselinePoint> baselinePoints,
+            final List<ManualWarpControl> priorControls,
+            final Optional<ManualHemisphereWarp2D> priorWarp,
+            final ManualHemisphereWarp2D.MidlineSegment mappedAtlasMidline,
+            final int previewWidth,
+            final int previewHeight,
+            final ManualWarpPrecondition precondition,
+            final String sourceHash,
+            final String atlasHash) {
+        this(contentRevision, targetSide, orientation, sectionMode,
+                atlasBoundary, tissueBoundary, matches, baselinePoints,
+                priorControls, priorWarp, mappedAtlasMidline, previewWidth,
+                previewHeight, precondition, sourceHash, atlasHash,
+                List.of(BoundaryExteriorArc.fromLegacy(atlasBoundary)),
+                legacyMatchArcIds(matches));
+    }
+
+    /** Explicit-topology constructor that assigns each supplied match once. */
+    public BoundaryWarpRequest(
+            final long contentRevision,
+            final ManualHemisphereWarp2D.AtlasSide targetSide,
+            final AtlasOrientation orientation,
+            final ReviewSectionMode sectionMode,
+            final List<BoundaryFitSample> atlasBoundary,
+            final List<BoundaryFitSample> tissueBoundary,
+            final List<BoundaryFitMatch> matches,
+            final List<BoundaryWarpBaselinePoint> baselinePoints,
+            final List<ManualWarpControl> priorControls,
+            final Optional<ManualHemisphereWarp2D> priorWarp,
+            final ManualHemisphereWarp2D.MidlineSegment mappedAtlasMidline,
+            final int previewWidth,
+            final int previewHeight,
+            final ManualWarpPrecondition precondition,
+            final String sourceHash,
+            final String atlasHash,
+            final List<BoundaryExteriorArc> exteriorArcs) {
+        this(contentRevision, targetSide, orientation, sectionMode,
+                atlasBoundary, tissueBoundary, matches, baselinePoints,
+                priorControls, priorWarp, mappedAtlasMidline, previewWidth,
+                previewHeight, precondition, sourceHash, atlasHash,
+                exteriorArcs, assignMatchArcIds(matches, baselinePoints,
+                        exteriorArcs, Map.of()));
     }
 
     /** Compatibility constructor that derives an installed-field baseline. */
@@ -107,7 +191,39 @@ public record BoundaryWarpRequest(
                 deriveBaseline(targetSide, matches, priorControls, priorWarp),
                 priorControls, priorWarp, mappedAtlasMidline,
                 previewWidth, previewHeight, precondition, sourceHash,
-                atlasHash);
+                atlasHash,
+                List.of(BoundaryExteriorArc.fromLegacy(atlasBoundary)),
+                legacyMatchArcIds(matches));
+    }
+
+    /** Compatibility constructor with generated baselines and explicit topology. */
+    public BoundaryWarpRequest(
+            final long contentRevision,
+            final ManualHemisphereWarp2D.AtlasSide targetSide,
+            final AtlasOrientation orientation,
+            final ReviewSectionMode sectionMode,
+            final List<BoundaryFitSample> atlasBoundary,
+            final List<BoundaryFitSample> tissueBoundary,
+            final List<BoundaryFitMatch> matches,
+            final List<ManualWarpControl> priorControls,
+            final Optional<ManualHemisphereWarp2D> priorWarp,
+            final ManualHemisphereWarp2D.MidlineSegment mappedAtlasMidline,
+            final int previewWidth,
+            final int previewHeight,
+            final ManualWarpPrecondition precondition,
+            final String sourceHash,
+            final String atlasHash,
+            final List<BoundaryExteriorArc> exteriorArcs) {
+        this(contentRevision, targetSide, orientation, sectionMode,
+                atlasBoundary, tissueBoundary, matches,
+                deriveBaseline(targetSide, matches, priorControls, priorWarp),
+                priorControls, priorWarp, mappedAtlasMidline, previewWidth,
+                previewHeight, precondition, sourceHash, atlasHash,
+                exteriorArcs,
+                assignMatchArcIds(matches,
+                        deriveBaseline(targetSide, matches, priorControls,
+                                priorWarp),
+                        exteriorArcs, Map.of()));
     }
 
     public BoundaryWarpRequest withMatches(
@@ -123,6 +239,20 @@ public record BoundaryWarpRequest(
         return withMatchesAndBaseline(checkedMatches, nextBaseline);
     }
 
+    /** Replaces editable pairs and their explicit exterior-arc assignments. */
+    public BoundaryWarpRequest withMatchesAndArcAssignments(
+            final List<BoundaryFitMatch> nextMatches,
+            final Map<String, String> nextMatchArcIds) {
+        final List<BoundaryFitMatch> checkedMatches = List.copyOf(
+                Objects.requireNonNull(nextMatches, "nextMatches"));
+        final List<BoundaryWarpBaselinePoint> nextBaseline = matches.isEmpty()
+                ? deriveBaseline(targetSide, checkedMatches, priorControls, priorWarp)
+                : rebaseBaseline(matches, baselinePoints, checkedMatches,
+                        targetSide, priorWarp);
+        return withMatchesArcIdsAndBaseline(checkedMatches,
+                nextMatchArcIds, nextBaseline);
+    }
+
     /**
      * Replaces editable pairs while carrying an explicit, already audited
      * installed baseline. This is used after a partial safe step so the next
@@ -132,12 +262,30 @@ public record BoundaryWarpRequest(
     public BoundaryWarpRequest withMatchesAndBaseline(
             final List<BoundaryFitMatch> nextMatches,
             final List<BoundaryWarpBaselinePoint> nextBaselinePoints) {
+        return withMatchesArcIdsAndBaseline(nextMatches,
+                assignMatchArcIds(nextMatches, nextBaselinePoints,
+                        exteriorArcs, matchArcIds), nextBaselinePoints);
+    }
+
+    /** Replaces editable pairs while explicitly preserving their arc assignment. */
+    public BoundaryWarpRequest withMatchesArcIdsAndBaseline(
+            final List<BoundaryFitMatch> nextMatches,
+            final Map<String, String> nextMatchArcIds,
+            final List<BoundaryWarpBaselinePoint> nextBaselinePoints) {
         return new BoundaryWarpRequest(contentRevision, targetSide,
                 orientation, sectionMode, atlasBoundary, tissueBoundary,
                 nextMatches, nextBaselinePoints,
                 priorControls, priorWarp, mappedAtlasMidline,
                 previewWidth, previewHeight, precondition, sourceHash,
-                atlasHash);
+                atlasHash, exteriorArcs, nextMatchArcIds);
+    }
+
+    /** Returns the atlas arc explicitly assigned to one editable match. */
+    public BoundaryExteriorArc exteriorArcFor(final String matchId) {
+        final String arcId = Objects.requireNonNull(matchArcIds.get(matchId),
+                "Unknown exterior arc assignment for match: " + matchId);
+        return exteriorArcs.stream().filter(arc -> arc.id().equals(arcId))
+                .findFirst().orElseThrow();
     }
 
     public BoundaryWarpBaselinePoint baselineFor(final String matchId) {
@@ -161,20 +309,28 @@ public record BoundaryWarpRequest(
                                 BoundaryWarpSolver.GROUP_ID))
                 .sorted(Comparator.comparing(ManualWarpControl::id))
                 .toList();
-        final long includedCount = checkedMatches.stream()
-                .filter(BoundaryFitMatch::included).count();
-        final boolean reuseInstalled = installed.size() == includedCount;
-        final List<BoundaryWarpBaselinePoint> result = new ArrayList<>(
-                checkedMatches.size());
-        int installedIndex = 0;
+        final List<BoundaryWarpBaselinePoint> result = new ArrayList<>(checkedMatches.size());
+        final HashSet<String> used = new HashSet<>();
         for (int index = 0; index < checkedMatches.size(); index++) {
             final BoundaryFitMatch match = checkedMatches.get(index);
-            if (reuseInstalled && match.included()) {
-                final ManualWarpControl control = installed.get(
-                        installedIndex++);
-                result.add(new BoundaryWarpBaselinePoint(match.id(),
-                        control.id(), control.sourcePoint(),
-                        control.targetPoint()));
+            final String suffix = "-" + Integer.toUnsignedString(match.id().hashCode(), 16);
+            final Optional<ManualWarpControl> byId = installed.stream()
+                    .filter(control -> control.id().endsWith(suffix)
+                            && !used.contains(control.id())).findFirst();
+            final Optional<ManualWarpControl> byPosition = installed.stream()
+                    .filter(control -> !used.contains(control.id())
+                            && control.targetPoint().equals(match.atlasPreviewPoint())).findFirst();
+            final Optional<ManualWarpControl> corresponding = byPosition.isPresent()
+                    ? byPosition : byId;
+            if (corresponding.isPresent()) {
+                final ManualWarpControl control = corresponding.orElseThrow();
+                used.add(control.id());
+                result.add(new BoundaryWarpBaselinePoint(match.id(), control.id(),
+                        control.sourcePoint(), control.targetPoint()));
+            } else if (!installed.isEmpty() && match.included()) {
+                throw new ManualWarpException(ManualWarpFailureKind.INVALID_CONTROL,
+                        "Re-suggest Border points at the applied density to preserve the existing warp.",
+                        "No installed Border control corresponds to " + match.id());
             } else {
                 result.add(derivedPoint(side, match, index, priorWarp));
             }
@@ -232,6 +388,89 @@ public record BoundaryWarpRequest(
                 Integer.toUnsignedString(match.id().hashCode(), 16));
         return new BoundaryWarpBaselinePoint(match.id(), controlId,
                 source, installedTarget);
+    }
+
+    private static Map<String, String> legacyMatchArcIds(
+            final List<BoundaryFitMatch> matches) {
+        final Map<String, String> result = new LinkedHashMap<>();
+        for (final BoundaryFitMatch match : Objects.requireNonNull(matches,
+                "matches")) {
+            if (match == null || result.put(match.id(), "legacy-exterior") != null) {
+                throw new IllegalArgumentException(
+                        "Boundary matches require unique ids before arc assignment");
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    private static Map<String, String> assignMatchArcIds(
+            final List<BoundaryFitMatch> matches,
+            final List<BoundaryWarpBaselinePoint> baselines,
+            final List<BoundaryExteriorArc> arcs,
+            final Map<String, String> preserved) {
+        final Map<String, BoundaryWarpBaselinePoint> byMatch = new HashMap<>();
+        for (final BoundaryWarpBaselinePoint baseline : Objects.requireNonNull(
+                baselines, "baselines")) {
+            byMatch.put(baseline.matchId(), baseline);
+        }
+        final Map<String, String> result = new LinkedHashMap<>();
+        for (final BoundaryFitMatch match : Objects.requireNonNull(matches,
+                "matches")) {
+            final String previous = preserved.get(match.id());
+            if (previous != null && arcs.stream().anyMatch(
+                    arc -> arc.id().equals(previous))) {
+                result.put(match.id(), previous);
+                continue;
+            }
+            final BoundaryWarpBaselinePoint baseline = byMatch.get(match.id());
+            final Point2D anchor = baseline == null
+                    ? match.atlasPreviewPoint() : baseline.targetPoint();
+            result.put(match.id(), nearestArcId(anchor, arcs));
+        }
+        return Map.copyOf(result);
+    }
+
+    private static String nearestArcId(
+            final Point2D point, final List<BoundaryExteriorArc> arcs) {
+        if (arcs.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "A boundary match cannot be assigned without an exterior arc");
+        }
+        double best = Double.POSITIVE_INFINITY;
+        String selected = null;
+        boolean tied = false;
+        for (final BoundaryExteriorArc arc : arcs) {
+            final double distance = arc.project(point).residual();
+            if (distance < best - 1e-7) {
+                best = distance;
+                selected = arc.id();
+                tied = false;
+            } else if (Math.abs(distance - best) <= 1e-7) {
+                tied = true;
+            }
+        }
+        if (tied) {
+            throw new IllegalArgumentException(
+                    "Boundary match lies equally close to multiple exterior arcs; assign its arc explicitly");
+        }
+        return Objects.requireNonNull(selected);
+    }
+
+    private static boolean matchesLegacyFlat(
+            final List<BoundaryFitSample> flat,
+            final List<BoundaryExteriorArc> arcs) {
+        final List<BoundaryFitSample> flattened = arcs.stream()
+                .flatMap(arc -> arc.samples().stream()).toList();
+        if (flat.equals(flattened)) {
+            return true;
+        }
+        if (arcs.size() == 1 && arcs.get(0).closed()
+                && !flattened.isEmpty()) {
+            final List<BoundaryFitSample> withClosure = new ArrayList<>(flattened);
+            withClosure.add(flattened.get(0));
+            return flat.equals(withClosure);
+        }
+        return false;
     }
 
     private static String requireHash(final String value,

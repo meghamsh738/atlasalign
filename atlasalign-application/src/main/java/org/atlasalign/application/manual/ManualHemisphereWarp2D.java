@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.EnumMap;
 import java.util.HashSet;
@@ -40,6 +41,10 @@ public final class ManualHemisphereWarp2D {
 
     public static final String ALGORITHM_REVISION =
             "reviewer-controlled-side-local-compact-pwa-v4-border-preserving-refinement";
+    public static final String CONSTRAINED_ALGORITHM_REVISION =
+            "reviewer-constrained-harmonic-pwa-v1";
+    public static final String FLEXIBLE_ALGORITHM_REVISION =
+            "reviewer-flexible-nonfolding-harmonic-pwa-v1";
     public static final String PIXEL_CENTER_CONVENTION =
             "top-left-pixel-center-is-(0,0)";
     public static final int MINIMUM_CONTROLS_PER_SIDE = 4;
@@ -55,7 +60,10 @@ public final class ManualHemisphereWarp2D {
     public static final int MAXIMUM_CONTROLS_PER_SIDE = 304;
     /** Default regular-interior density; structure groups may use four. */
     public static final int DEFAULT_CONTROLS_PER_SIDE = 24;
-    public static final int MAXIMUM_MESH_TRIANGLES = 5000;
+    public static final int MAXIMUM_MESH_TRIANGLES = 64000;
+    private static final int MAXIMUM_QUALITY_TRIANGLES = 40000;
+    public static final int SNAPSHOT_FORMAT_VERSION = 1;
+    public static final int MAXIMUM_SNAPSHOT_VERTICES = MAXIMUM_MESH_TRIANGLES * 3;
 
     private static final double MINIMUM_LOCAL_SUPPORT_FRACTION = 0.08;
     private static final double MAXIMUM_LOCAL_SUPPORT_FRACTION = 0.14;
@@ -81,6 +89,363 @@ public final class ManualHemisphereWarp2D {
     private final double seamWidth;
     private final Diagnostics diagnostics;
     private final MeshState meshState;
+    private final ManualWarpConstraints constraintState;
+
+    /** One recorded source vertex and its already-solved displacement. */
+    public record VertexSnapshot(Point2D source, double displacementX,
+            double displacementY, boolean fixed) {
+        public VertexSnapshot {
+            source = Objects.requireNonNull(source, "source");
+            if (!allFinite(displacementX, displacementY)) {
+                throw new IllegalArgumentException("Saved mesh displacements must be finite");
+            }
+        }
+    }
+
+    /** Ordered source-mesh triangle indices; no topology is regenerated. */
+    public record TriangleIndices(int a, int b, int c) {
+        public TriangleIndices {
+            if (a < 0 || b < 0 || c < 0 || a == b || b == c || c == a) {
+                throw new IllegalArgumentException("Saved mesh triangle indices must be distinct and non-negative");
+            }
+        }
+    }
+
+    public record SideSnapshot(AtlasSide atlasSide, ImageSide imageSide,
+            List<Point2D> polygon, List<VertexSnapshot> vertices,
+            List<TriangleIndices> triangles, List<ManualWarpControl> controls,
+            boolean locallySupported) {
+        public SideSnapshot {
+            atlasSide = Objects.requireNonNull(atlasSide, "atlasSide");
+            imageSide = Objects.requireNonNull(imageSide, "imageSide");
+            polygon = snapshotList(polygon, 3, MAXIMUM_SNAPSHOT_VERTICES, "polygon");
+            vertices = snapshotList(vertices, 3, MAXIMUM_SNAPSHOT_VERTICES, "vertices");
+            triangles = snapshotList(triangles, 1, MAXIMUM_MESH_TRIANGLES, "triangles");
+            controls = snapshotList(controls, 0, MAXIMUM_CONTROLS_PER_SIDE, "controls");
+            if (!controls.isEmpty() && controls.size() < MINIMUM_CONTROLS_PER_SIDE) {
+                throw new IllegalArgumentException("An active saved side requires at least four controls");
+            }
+            for (final TriangleIndices triangle : triangles) {
+                if (triangle.a() >= vertices.size() || triangle.b() >= vertices.size()
+                        || triangle.c() >= vertices.size()) {
+                    throw new IllegalArgumentException("Saved mesh triangle index exceeds the vertex count");
+                }
+            }
+            for (final ManualWarpControl control : controls) {
+                if (control.atlasSide() != atlasSide) {
+                    throw new IllegalArgumentException("Saved controls must belong to their recorded side");
+                }
+            }
+            requireTypedCapacity(atlasSide, controls);
+        }
+    }
+
+    /**
+     * Exact solved state. The nullable outline represents the historic FULL
+     * boundary-authoritative domain; absent side entries remain exact identity.
+     */
+    public record Snapshot(int formatVersion, AtlasOrientation orientation,
+            ReviewSectionMode reviewSectionMode, MidlineSegment imageMidline,
+            List<Point2D> imageMidlinePath, int previewWidth, int previewHeight,
+            double seamWidth, Diagnostics diagnostics, List<SideSnapshot> sides,
+            BoundaryAuthoritativeTransform2D.Snapshot outline, String snapshotSha256,
+            ManualWarpConstraints constraints, ManualWarpValidationPolicy validationPolicy) {
+        public Snapshot(int formatVersion, AtlasOrientation orientation, ReviewSectionMode reviewSectionMode,
+                MidlineSegment imageMidline, List<Point2D> imageMidlinePath, int previewWidth, int previewHeight,
+                double seamWidth, Diagnostics diagnostics, List<SideSnapshot> sides,
+                BoundaryAuthoritativeTransform2D.Snapshot outline, String snapshotSha256,
+                ManualWarpConstraints constraints) {
+            this(formatVersion, orientation, reviewSectionMode, imageMidline, imageMidlinePath,
+                    previewWidth, previewHeight, seamWidth, diagnostics, sides, outline, snapshotSha256,
+                    constraints, ManualWarpValidationPolicy.LEGACY_BOUNDED);
+        }
+
+        public Snapshot(
+                int formatVersion,
+                AtlasOrientation orientation,
+                ReviewSectionMode reviewSectionMode,
+                MidlineSegment imageMidline,
+                List<Point2D> imageMidlinePath,
+                int previewWidth,
+                int previewHeight,
+                double seamWidth,
+                Diagnostics diagnostics,
+                List<SideSnapshot> sides,
+                BoundaryAuthoritativeTransform2D.Snapshot outline,
+                String snapshotSha256) {
+            this(
+                    formatVersion,
+                    orientation,
+                    reviewSectionMode,
+                    imageMidline,
+                    imageMidlinePath,
+                    previewWidth,
+                    previewHeight,
+                    seamWidth,
+                    diagnostics,
+                    sides,
+                    outline,
+                    snapshotSha256,
+                    null);
+        }
+
+        public Snapshot {
+            if (formatVersion != 1 && formatVersion != 2 && formatVersion != 3) {
+                throw new IllegalArgumentException("Unsupported hemisphere mesh snapshot version");
+            }
+            validationPolicy = validationPolicy == null && formatVersion < 3
+                    ? ManualWarpValidationPolicy.LEGACY_BOUNDED
+                    : Objects.requireNonNull(validationPolicy, "validationPolicy");
+            orientation = Objects.requireNonNull(orientation, "orientation");
+            reviewSectionMode = Objects.requireNonNull(reviewSectionMode, "reviewSectionMode");
+            imageMidline = Objects.requireNonNull(imageMidline, "imageMidline");
+            imageMidlinePath = snapshotList(imageMidlinePath, 2,
+                    MAXIMUM_SNAPSHOT_VERTICES, "imageMidlinePath");
+            sides = snapshotList(sides, 1, AtlasSide.values().length, "sides");
+            diagnostics = Objects.requireNonNull(diagnostics, "diagnostics");
+            snapshotSha256 = Objects.requireNonNull(snapshotSha256, "snapshotSha256");
+            if (!orientation.confirmed() || previewWidth <= 1 || previewHeight <= 1
+                    || !Double.isFinite(seamWidth) || seamWidth <= 0
+                    || !imageMidlinePath.get(0).equals(imageMidline.dorsal())
+                    || !imageMidlinePath.get(imageMidlinePath.size() - 1).equals(imageMidline.ventral())
+                    || !(ALGORITHM_REVISION.equals(diagnostics.algorithmRevision())
+                            || CONSTRAINED_ALGORITHM_REVISION.equals(
+                                    diagnostics.algorithmRevision())
+                            || FLEXIBLE_ALGORITHM_REVISION.equals(diagnostics.algorithmRevision()))
+                    || !PIXEL_CENTER_CONVENTION.equals(diagnostics.pixelCenterConvention())
+                    || diagnostics.orientation() != orientation
+                    || !diagnostics.imageMidline().equals(imageMidline)
+                    || diagnostics.previewWidth() != previewWidth || diagnostics.previewHeight() != previewHeight
+                    || Double.compare(diagnostics.seamWidth(), seamWidth) != 0
+                    || !snapshotSha256.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Saved hemisphere mesh metadata is inconsistent");
+            }
+            if ((formatVersion >= 2) != (constraints != null)
+                    || (formatVersion == 2) != CONSTRAINED_ALGORITHM_REVISION.equals(diagnostics.algorithmRevision())
+                    || (formatVersion == 3) != FLEXIBLE_ALGORITHM_REVISION.equals(diagnostics.algorithmRevision())
+                    || validationPolicy != policyForAlgorithm(diagnostics.algorithmRevision())) {
+                throw new IllegalArgumentException(
+                        "Saved mesh constraint version does not match its solver");
+            }
+            int previousSide = -1;
+            int triangleCount = 0;
+            final Set<String> controlIds = new HashSet<>();
+            int leftCount = 0;
+            int rightCount = 0;
+            for (final SideSnapshot side : sides) {
+                if (side.atlasSide().ordinal() <= previousSide
+                        || side.imageSide() != imageSideFor(side.atlasSide(), orientation)) {
+                    throw new IllegalArgumentException("Saved mesh sides must be unique, ordered, and correctly oriented");
+                }
+                previousSide = side.atlasSide().ordinal();
+                triangleCount = Math.addExact(triangleCount, side.triangles().size());
+                for (final ManualWarpControl control : side.controls()) {
+                    if (!controlIds.add(control.id())) {
+                        throw new IllegalArgumentException("Saved control IDs must be unique");
+                    }
+                }
+                if (side.atlasSide() == AtlasSide.LEFT) {
+                    leftCount = side.controls().size();
+                } else {
+                    rightCount = side.controls().size();
+                }
+            }
+            if (constraints != null)
+                constraints.validateControls(
+                        sides.stream().flatMap(side -> side.controls().stream()).toList());
+            if (triangleCount > MAXIMUM_MESH_TRIANGLES
+                    || diagnostics.meshTriangleCount() != triangleCount
+                    || diagnostics.atlasLeftControlCount() != leftCount
+                    || diagnostics.atlasRightControlCount() != rightCount
+                    || (outline == null && !diagnostics.outlineContentSha256().isEmpty())
+                    || (outline != null && (reviewSectionMode != ReviewSectionMode.FULL
+                    || outline.diagnostics().previewWidth() != previewWidth
+                    || outline.diagnostics().previewHeight() != previewHeight
+                    || !diagnostics.outlineContentSha256().equals(outline.diagnostics().contentSha256())))) {
+                throw new IllegalArgumentException("Saved hemisphere mesh counts or outline identity do not match");
+            }
+        }
+    }
+
+    public Snapshot snapshot() {
+        final List<SideSnapshot> sides = meshState.meshes.values().stream()
+                .map(MeshSide::snapshot).toList();
+        final BoundaryAuthoritativeTransform2D.Snapshot outline = meshState.outline == null
+                ? null : meshState.outline.snapshot();
+        final Snapshot unsigned = new Snapshot(
+                        validationPolicy().bounded() ? (constraintState == null ? 1 : 2) : 3, orientation,
+                reviewSectionMode, imageMidline, imageMidlinePath, previewWidth, previewHeight,
+                seamWidth, diagnostics, sides, outline, "0".repeat(64),
+                        constraintState, validationPolicy());
+        return new Snapshot(unsigned.formatVersion(), orientation, reviewSectionMode,
+                imageMidline, imageMidlinePath, previewWidth, previewHeight, seamWidth,
+                diagnostics, sides, outline, snapshotHash(unsigned),
+                constraintState, validationPolicy());
+    }
+
+    /** Copies saved solved patches directly and rebuilds only runtime indexes. */
+    public static ManualHemisphereWarp2D restore(final Snapshot snapshot) {
+        final Snapshot saved = Objects.requireNonNull(snapshot, "snapshot");
+        if (!snapshotHash(saved).equals(saved.snapshotSha256())) {
+            throw new IllegalArgumentException("Saved hemisphere snapshot hash does not match");
+        }
+        final BoundaryAuthoritativeTransform2D outline = saved.outline() == null
+                ? null : BoundaryAuthoritativeTransform2D.restore(saved.outline());
+        if (outline != null && !outline.hemisphereMidlinePath().equals(saved.imageMidlinePath())) {
+            throw new IllegalArgumentException("Saved hemisphere midline does not match its exact outline");
+        }
+        final EnumMap<AtlasSide, MeshSide> meshes = new EnumMap<>(AtlasSide.class);
+        final double diagonal = Math.hypot(saved.previewWidth(), saved.previewHeight());
+        for (final SideSnapshot side : saved.sides()) {
+            meshes.put(side.atlasSide(), new MeshSide(side, saved.imageMidline(), diagonal, saved.constraints(), saved.validationPolicy()));
+        }
+        final List<ManualWarpControl> controls = saved.sides().stream()
+                .flatMap(side -> side.controls().stream()).toList();
+        final MeshState state = outline == null
+                ? new MeshState(saved.previewWidth(), saved.previewHeight(), saved.orientation(),
+                        saved.reviewSectionMode(), saved.imageMidline(), saved.imageMidlinePath(), meshes, controls)
+                : new MeshState(outline, saved.orientation(), saved.imageMidline(),
+                        saved.imageMidlinePath(), meshes, controls);
+        if (!constraintHash(state.contentSha256(), saved.constraints(), saved.validationPolicy()).equals(saved.diagnostics().contentSha256())) {
+            throw new IllegalArgumentException("Saved hemisphere geometry hash does not match");
+        }
+        final MeshAudit audit = state.audit(diagonal);
+        final Diagnostics recorded = saved.diagnostics();
+        final Diagnostics audited = new Diagnostics(
+                        recorded.algorithmRevision(), PIXEL_CENTER_CONVENTION,
+                saved.orientation(), saved.imageMidline(), saved.previewWidth(), saved.previewHeight(),
+                saved.seamWidth(), recorded.atlasLeftControlCount(), recorded.atlasRightControlCount(),
+                audit.minimumDeterminant(), audit.minimumSingularValue(), audit.maximumSingularValue(),
+                audit.maximumAnisotropy(), audit.maximumDisplacement(), audit.maximumRoundTripError(),
+                        constraintHash(state.contentSha256(), saved.constraints(), saved.validationPolicy()), state.triangleCount(), recorded.outlineContentSha256(), recorded.solveNanos());
+        if (!audited.equals(recorded)) {
+            throw new IllegalArgumentException("Saved hemisphere diagnostics do not match the audited mesh");
+        }
+        return new ManualHemisphereWarp2D(saved.orientation(), saved.reviewSectionMode(),
+                saved.imageMidline(), saved.imageMidlinePath(), saved.previewWidth(), saved.previewHeight(),
+                saved.seamWidth(), recorded, state,
+                saved.constraints());
+    }
+
+    private static <T> List<T> snapshotList(final List<T> values,
+            final int minimum, final int maximum, final String name) {
+        Objects.requireNonNull(values, name);
+        if (values.size() < minimum || values.size() > maximum) {
+            throw new IllegalArgumentException("Saved " + name + " count is out of bounds");
+        }
+        return List.copyOf(values);
+    }
+
+    /** Full snapshot digest supplements the historic, narrower mesh identity. */
+    private static String snapshotHash(final Snapshot saved) {
+        final MessageDigest digest = sha256();
+        updateString(digest, "atlasalign-hemisphere-snapshot");
+        updateInt(digest, saved.formatVersion());
+        if (saved.formatVersion() >= 3) updateString(digest, saved.validationPolicy().name());
+        updateString(digest, saved.orientation().name());
+        updateString(digest, saved.reviewSectionMode().name());
+        updateSnapshotPoint(digest, saved.imageMidline().dorsal());
+        updateSnapshotPoint(digest, saved.imageMidline().ventral());
+        updateInt(digest, saved.imageMidlinePath().size());
+        saved.imageMidlinePath().forEach(point -> updateSnapshotPoint(digest, point));
+        updateInt(digest, saved.previewWidth());
+        updateInt(digest, saved.previewHeight());
+        updateSnapshotDouble(digest, saved.seamWidth());
+        final Diagnostics diagnostics = saved.diagnostics();
+        updateString(digest, diagnostics.algorithmRevision());
+        updateString(digest, diagnostics.pixelCenterConvention());
+        updateString(digest, diagnostics.contentSha256());
+        updateString(digest, diagnostics.outlineContentSha256());
+        updateInt(digest, diagnostics.atlasLeftControlCount());
+        updateInt(digest, diagnostics.atlasRightControlCount());
+        updateInt(digest, diagnostics.meshTriangleCount());
+        for (final double value : new double[]{diagnostics.minimumJacobianDeterminant(),
+                diagnostics.minimumSingularValue(), diagnostics.maximumSingularValue(),
+                diagnostics.maximumAnisotropy(), diagnostics.maximumDisplacement(),
+                diagnostics.maximumInverseRoundTripError()}) {
+            updateSnapshotDouble(digest, value);
+        }
+        digest.update(ByteBuffer.allocate(Long.BYTES).putLong(diagnostics.solveNanos()).array());
+        updateInt(digest, saved.sides().size());
+        for (final SideSnapshot side : saved.sides()) {
+            updateString(digest, side.atlasSide().name());
+            updateString(digest, side.imageSide().name());
+            digest.update((byte) (side.locallySupported() ? 1 : 0));
+            updateInt(digest, side.polygon().size());
+            side.polygon().forEach(point -> updateSnapshotPoint(digest, point));
+            updateInt(digest, side.vertices().size());
+            for (final VertexSnapshot vertex : side.vertices()) {
+                updateSnapshotPoint(digest, vertex.source());
+                updateSnapshotDouble(digest, vertex.displacementX());
+                updateSnapshotDouble(digest, vertex.displacementY());
+                digest.update((byte) (vertex.fixed() ? 1 : 0));
+            }
+            updateInt(digest, side.triangles().size());
+            for (final TriangleIndices triangle : side.triangles()) {
+                updateInt(digest, triangle.a());
+                updateInt(digest, triangle.b());
+                updateInt(digest, triangle.c());
+            }
+            updateInt(digest, side.controls().size());
+            for (final ManualWarpControl control : side.controls()) {
+                updateString(digest, control.id());
+                updateString(digest, control.atlasSide().name());
+                updateString(digest, control.origin().name());
+                updateString(digest, control.groupId());
+                updateString(digest, control.structureAcronym());
+                updateSnapshotPoint(digest, control.sourcePoint());
+                updateSnapshotPoint(digest, control.targetPoint());
+            }
+        }
+        if (saved.constraints() != null) {
+            var constraints = saved.constraints();
+            updateInt(digest, constraints.anchoredControlIds().size());
+            constraints.anchoredControlIds().stream()
+                    .sorted()
+                    .forEach(id -> updateString(digest, id));
+            updateInt(digest, constraints.releasedBorderControlIds().size());
+            constraints.releasedBorderControlIds().stream()
+                    .sorted()
+                    .forEach(id -> updateString(digest, id));
+            updateInt(digest, constraints.boundaryAnchors().size());
+            for (var anchor : constraints.boundaryAnchors()) {
+                updateString(digest, anchor.side().name());
+                updateSnapshotPoint(digest, anchor.source());
+                updateSnapshotPoint(digest, anchor.target());
+            }
+        }
+        digest.update((byte) (saved.outline() == null ? 0 : 1));
+        if (saved.outline() != null) {
+            final BoundaryAuthoritativeTransform2D.Diagnostics boundary = saved.outline().diagnostics();
+            updateInt(digest, saved.outline().formatVersion());
+            // Boundary restore independently verifies its complete geometry hash.
+            updateString(digest, boundary.contentSha256());
+            updateString(digest, boundary.algorithmRevision());
+            updateString(digest, boundary.pixelCenterConvention());
+            updateInt(digest, boundary.previewWidth());
+            updateInt(digest, boundary.previewHeight());
+            updateInt(digest, boundary.commonBoundaryVertexCount());
+            updateInt(digest, boundary.atlasCanonicalTriangleCount());
+            updateInt(digest, boundary.tissueCanonicalTriangleCount());
+            updateInt(digest, boundary.commonRefinedTriangleCount());
+            for (final double value : new double[]{boundary.maximumBoundaryErrorPixels(),
+                    boundary.minimumSourceSignedDoubleArea(), boundary.minimumTargetSignedDoubleArea(),
+                    boundary.sourceMeshArea(), boundary.atlasPolygonArea(), boundary.targetMeshArea(),
+                    boundary.tissuePolygonArea()}) {
+                updateSnapshotDouble(digest, value);
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void updateSnapshotPoint(final MessageDigest digest, final Point2D point) {
+        updateSnapshotDouble(digest, point.x());
+        updateSnapshotDouble(digest, point.y());
+    }
+
+    private static void updateSnapshotDouble(final MessageDigest digest, final double value) {
+        digest.update(ByteBuffer.allocate(Long.BYTES).putLong(Double.doubleToRawLongBits(value)).array());
+    }
 
     private ManualHemisphereWarp2D(
             final AtlasOrientation orientation,
@@ -92,6 +457,31 @@ public final class ManualHemisphereWarp2D {
             final double seamWidth,
             final Diagnostics diagnostics,
             final MeshState meshState) {
+        this(
+                orientation,
+                reviewSectionMode,
+                imageMidline,
+                imageMidlinePath,
+                previewWidth,
+                previewHeight,
+                seamWidth,
+                diagnostics,
+                meshState,
+                null);
+    }
+
+    private ManualHemisphereWarp2D(
+            AtlasOrientation orientation,
+            ReviewSectionMode reviewSectionMode,
+            MidlineSegment imageMidline,
+            List<Point2D> imageMidlinePath,
+            int previewWidth,
+            int previewHeight,
+            double seamWidth,
+            Diagnostics diagnostics,
+            MeshState meshState,
+            ManualWarpConstraints constraints) {
+        this.constraintState = constraints;
         this.orientation = Objects.requireNonNull(orientation, "orientation");
         this.reviewSectionMode = Objects.requireNonNull(
                 reviewSectionMode, "reviewSectionMode");
@@ -113,6 +503,1724 @@ public final class ManualHemisphereWarp2D {
         this.seamWidth = seamWidth;
         this.diagnostics = Objects.requireNonNull(diagnostics, "diagnostics");
         this.meshState = Objects.requireNonNull(meshState, "meshState");
+    }
+
+    private static String constraintHash(String meshHash, ManualWarpConstraints constraints) {
+        if (constraints == null) return meshHash;
+        var digest = sha256();
+        updateString(digest, meshHash);
+        constraints.anchoredControlIds().stream()
+                .sorted()
+                .forEach(id -> updateString(digest, "pin:" + id));
+        constraints.releasedBorderControlIds().stream()
+                .sorted()
+                .forEach(id -> updateString(digest, "release:" + id));
+        for (var a : constraints.boundaryAnchors()) {
+            updateString(digest, a.side().name());
+            updateSnapshotPoint(digest, a.source());
+            updateSnapshotPoint(digest, a.target());
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static ManualWarpValidationPolicy policyForAlgorithm(final String algorithm) {
+        return FLEXIBLE_ALGORITHM_REVISION.equals(algorithm)
+                ? ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING : ManualWarpValidationPolicy.LEGACY_BOUNDED;
+    }
+
+    public ManualWarpValidationPolicy validationPolicy() {
+        return policyForAlgorithm(diagnostics.algorithmRevision());
+    }
+
+    private static String constraintHash(String meshHash, ManualWarpConstraints constraints,
+            ManualWarpValidationPolicy policy) {
+        final String geometryHash = constraintHash(meshHash, constraints);
+        if (policy.bounded()) return geometryHash;
+        final var digest = sha256();
+        updateString(digest, geometryHash);
+        updateString(digest, policy.name());
+        updateString(digest, FLEXIBLE_ALGORITHM_REVISION);
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Measurements outside the historic quality limits are advisory for flexible fits. */
+    public List<ManualWarpSafetyReport> distortionWarnings() {
+        if (validationPolicy().bounded()) return List.of();
+        final var warnings = new ArrayList<ManualWarpSafetyReport>();
+        for (final var mesh : meshState.meshes.values()) {
+            final var audit = mesh.audit(mesh.previewDiagonal);
+            addDistortionWarning(warnings, ManualWarpSafetyGate.DETERMINANT, audit.minimumDeterminant(),
+                    MINIMUM_JACOBIAN_DETERMINANT, true, mesh.atlasSide, audit, "Strong local compression");
+            addDistortionWarning(warnings, ManualWarpSafetyGate.MINIMUM_SINGULAR_VALUE, audit.minimumSingularValue(),
+                    MINIMUM_SINGULAR_VALUE, true, mesh.atlasSide, audit, "Strong directional compression");
+            addDistortionWarning(warnings, ManualWarpSafetyGate.MAXIMUM_SINGULAR_VALUE, audit.maximumSingularValue(),
+                    MAXIMUM_SINGULAR_VALUE, false, mesh.atlasSide, audit, "Strong local stretching");
+            addDistortionWarning(warnings, ManualWarpSafetyGate.ANISOTROPY, audit.maximumAnisotropy(),
+                    MAXIMUM_ANISOTROPY, false, mesh.atlasSide, audit, "Unequal directional stretching");
+            addDistortionWarning(warnings, ManualWarpSafetyGate.DISPLACEMENT, audit.maximumDisplacement(),
+                    MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * mesh.previewDiagonal, false, mesh.atlasSide, audit,
+                    "Large displacement");
+        }
+        return List.copyOf(warnings);
+    }
+
+    private static void addDistortionWarning(List<ManualWarpSafetyReport> warnings, ManualWarpSafetyGate gate,
+            double value, double threshold, boolean lower, AtlasSide side, MeshAudit audit, String detail) {
+        if (lower ? value < threshold : value > threshold)
+            warnings.add(ManualWarpSafetyReport.measured(gate, value, threshold, side, audit.warningLocations().get(gate), detail));
+    }
+
+    public ManualWarpConstraints constraints() {
+        return constraintState == null ? ManualWarpConstraints.legacy(controls()) : constraintState;
+    }
+
+    public boolean anchored(final String id) {
+        return constraints().anchoredControlIds().contains(id);
+    }
+
+    /** Exact constraints on the installed affine patches, with expanding influence. */
+    public static ManualHemisphereWarp2D fitConstrained(
+            final Optional<ManualHemisphereWarp2D> prior,
+            final List<ManualWarpControl> controls,
+            final ManualWarpConstraints constraints,
+            final AtlasOrientation orientation,
+            final ReviewSectionMode mode,
+            final MidlineSegment midline,
+            final int width,
+            final int height) {
+        return fitConstrained(
+                prior, controls, constraints, orientation, mode, midline, width, height, 0);
+    }
+
+    /** Boundary fitting may use a subpixel tolerance; saved and Interior constraints remain exact. */
+    public static ManualHemisphereWarp2D fitConstrained(
+            final Optional<ManualHemisphereWarp2D> prior,
+            final List<ManualWarpControl> controls,
+            final ManualWarpConstraints constraints,
+            final AtlasOrientation orientation,
+            final ReviewSectionMode mode,
+            final MidlineSegment midline,
+            final int width,
+            final int height,
+            final double boundaryTolerance) {
+        return fitConstrained(prior, controls, constraints, orientation, mode, midline,
+                width, height, boundaryTolerance, BoundaryArcConstraints.none());
+    }
+
+    /** Fit exact controls while allowing ordered tangential motion on accepted Border arcs. */
+    public static ManualHemisphereWarp2D fitConstrained(
+            final Optional<ManualHemisphereWarp2D> prior,
+            final List<ManualWarpControl> controls,
+            final ManualWarpConstraints constraints,
+            final AtlasOrientation orientation,
+            final ReviewSectionMode mode,
+            final MidlineSegment midline,
+            final int width,
+            final int height,
+            final double boundaryTolerance,
+            final BoundaryArcConstraints.TargetProjector targetProjector) {
+        return fitConstrained(prior, controls, constraints, orientation, mode, midline, width, height,
+                boundaryTolerance, targetProjector, () -> false);
+    }
+
+    /** Cancellation is checked during nonlinear iterations; no partial field escapes. */
+    public static ManualHemisphereWarp2D fitConstrained(
+            final Optional<ManualHemisphereWarp2D> prior, final List<ManualWarpControl> controls,
+            final ManualWarpConstraints constraints, final AtlasOrientation orientation,
+            final ReviewSectionMode mode, final MidlineSegment midline, final int width, final int height,
+            final double boundaryTolerance, final BoundaryArcConstraints.TargetProjector targetProjector,
+            final java.util.function.BooleanSupplier cancelled) {
+        return fitConstrained(prior, controls, constraints, orientation, mode, midline, width, height,
+                boundaryTolerance, targetProjector, cancelled, null);
+    }
+
+    /** The strict Border support is captured once and reused by every retry. */
+    static ManualHemisphereWarp2D fitConstrained(
+            final Optional<ManualHemisphereWarp2D> prior, final List<ManualWarpControl> controls,
+            final ManualWarpConstraints constraints, final AtlasOrientation orientation,
+            final ReviewSectionMode mode, final MidlineSegment midline, final int width, final int height,
+            final double boundaryTolerance, final BoundaryArcConstraints.TargetProjector targetProjector,
+            final java.util.function.BooleanSupplier cancelled, final StrictBorderLocality locality) {
+        try (var progress = ManualWarpProgress.childRange(0, 100)) {
+            progress.report(0, "Preparing the complete requested movement");
+            checkCancellation(cancelled);
+            try {
+                final var result = fitConstrainedOnce(prior, controls, constraints, orientation, mode, midline,
+                        width, height, boundaryTolerance, targetProjector, null, List.of(), false, false, cancelled,
+                        locality);
+                progress.report(100, "Requested movement passed mesh validation");
+                return result;
+            } catch (ManualWarpException unsafeOriginalTopology) {
+                progress.report(20, "Retrying the complete movement with alternate mesh topology");
+                if (prior.isPresent() && !constraints.boundaryAnchors().isEmpty()) {
+                    try {
+                        // A changed free diagonal can resolve a straightening request.
+                        final var result = fitConstrainedOnce(prior, controls, constraints, orientation, mode, midline,
+                                width, height, boundaryTolerance, targetProjector, null, List.of(), true, false,
+                                cancelled, locality);
+                        progress.report(100, "Requested movement passed mesh validation");
+                        return result;
+                    } catch (ManualWarpException unsafeNewTopology) {
+                        // Continue the complete request from the last valid internal field.
+                        progress.report(45, "Starting complete-motion continuation");
+                    }
+                }
+                final var result = fitByContinuation(prior, controls, constraints, orientation, mode, midline,
+                        width, height, boundaryTolerance, targetProjector, cancelled, locality);
+                progress.report(100, "Complete requested movement passed mesh validation");
+                return result;
+            }
+        }
+    }
+
+    /**
+     * Large valid moves can invert the initial harmonic guess. Advance the hard
+     * constraints through small internal solves, carrying the achieved free mesh.
+     * No intermediate field is returned or installed; only the complete request
+     * can succeed. Accepted, unchanged Border constraints stay fixed at every step.
+     */
+    private static ManualHemisphereWarp2D fitByContinuation(
+            Optional<ManualHemisphereWarp2D> prior, List<ManualWarpControl> controls,
+            ManualWarpConstraints constraints, AtlasOrientation orientation, ReviewSectionMode mode,
+            MidlineSegment midline, int width, int height, double boundaryTolerance,
+            BoundaryArcConstraints.TargetProjector projector,
+            java.util.function.BooleanSupplier cancelled, StrictBorderLocality locality) {
+        final var startingControls = controls.stream().map(c -> new ManualWarpControl(
+                c.id(), c.atlasSide(), c.origin(), c.groupId(), c.structureAcronym(), c.sourcePoint(),
+                prior.map(w -> w.apply(c.atlasSide(), c.sourcePoint())).orElse(c.sourcePoint()))).toList();
+        final var startingAnchors = constraints.boundaryAnchors().stream().map(a ->
+                new ManualWarpConstraints.BoundaryAnchor(a.side(), a.source(),
+                        prior.map(w -> w.apply(a.side(), a.source())).orElse(a.source()))).toList();
+        var current = fitConstrainedOnce(prior, startingControls,
+                new ManualWarpConstraints(constraints.anchoredControlIds(), startingAnchors,
+                        constraints.releasedBorderControlIds()), orientation, mode, midline,
+                width, height, 0, BoundaryArcConstraints.none(), null, List.of(), false, true, cancelled,
+                locality);
+        double achieved = 0, step = .125;
+        RuntimeException lastFailure = null;
+        for (int attempt = 0; attempt < 128 && achieved < 1; attempt++) {
+            checkCancellation(cancelled);
+            final double fraction = Math.min(1, achieved + step);
+            final var stagedControls = new ArrayList<ManualWarpControl>();
+            for (int i = 0; i < controls.size(); i++) {
+                final var c = controls.get(i);
+                stagedControls.add(new ManualWarpControl(c.id(), c.atlasSide(), c.origin(), c.groupId(),
+                        c.structureAcronym(), c.sourcePoint(), interpolatePoint(
+                                startingControls.get(i).targetPoint(), c.targetPoint(), fraction)));
+            }
+            final var stagedAnchors = new ArrayList<ManualWarpConstraints.BoundaryAnchor>();
+            for (int i = 0; i < startingAnchors.size(); i++) {
+                final var a = constraints.boundaryAnchors().get(i);
+                stagedAnchors.add(new ManualWarpConstraints.BoundaryAnchor(a.side(), a.source(),
+                        interpolatePoint(startingAnchors.get(i).target(), a.target(), fraction)));
+            }
+            try {
+                current = fitConstrainedOnce(Optional.of(current), stagedControls,
+                        new ManualWarpConstraints(constraints.anchoredControlIds(), stagedAnchors,
+                                constraints.releasedBorderControlIds()), orientation, mode, midline,
+                        // Dense curve samples keep their allowed subpixel slack
+                        // throughout continuation. Making them exact at intermediate
+                        // steps can trap a narrow fan before a valid final fit.
+                        // Authored endpoints remain hard constraints at every step.
+                        width, height, boundaryTolerance,
+                        fraction == 1 ? projector : BoundaryArcConstraints.none(),
+                        null, List.of(), boundaryTolerance > 0, true, cancelled, locality);
+                achieved = fraction;
+                step = Math.min(.25, step * 1.5);
+            } catch (ManualWarpException unsafeStep) {
+                lastFailure = unsafeStep;
+                step *= .5;
+                if (step < 1.0 / 1024) throw unsafeStep;
+            }
+        }
+        if (achieved != 1) throw new IllegalArgumentException(
+                "The complete request could not be fitted without a fold. Check the conflicting points.", lastFailure);
+        return current;
+    }
+
+    private static Point2D interpolatePoint(Point2D start, Point2D end, double fraction) {
+        return fraction == 1 ? end : new Point2D(start.x() + fraction * (end.x() - start.x()),
+                start.y() + fraction * (end.y() - start.y()));
+    }
+
+    /** Preserve accepted arcs as explicit edges without changing any installed affine patch. */
+    public static ManualHemisphereWarp2D retainBoundary(
+            final ManualHemisphereWarp2D warp, final AtlasSide side,
+            final List<List<Point2D>> chains) {
+        return retainBoundary(warp, side, chains, () -> false);
+    }
+
+    public static ManualHemisphereWarp2D retainBoundary(
+            final ManualHemisphereWarp2D warp, final AtlasSide side,
+            final List<List<Point2D>> chains,
+            final java.util.function.BooleanSupplier cancelled) {
+        return retainBoundary(warp, side, chains, cancelled, null);
+    }
+
+    static ManualHemisphereWarp2D retainBoundary(
+            final ManualHemisphereWarp2D warp, final AtlasSide side,
+            final List<List<Point2D>> chains,
+            final java.util.function.BooleanSupplier cancelled,
+            final StrictBorderLocality locality) {
+        checkCancellation(cancelled);
+        final var splitChains = splitRetainedChains(warp.meshState.meshes.get(side), chains);
+        final var anchors = new ArrayList<>(warp.constraints().boundaryAnchors());
+        for (var chain : splitChains) for (var point : chain) {
+            if (anchors.stream().noneMatch(a -> a.side() == side && distance(a.source(), point) <= MESH_EPSILON))
+                anchors.add(new ManualWarpConstraints.BoundaryAnchor(side, point, warp.apply(side, point)));
+        }
+        if (anchors.size() > 16000)
+            throw new IllegalArgumentException("The complete border exceeds the retained mesh limit");
+        return fitConstrainedOnce(Optional.of(warp), warp.controls(),
+                new ManualWarpConstraints(warp.constraints().anchoredControlIds(), anchors,
+                        warp.constraints().releasedBorderControlIds()),
+                warp.orientation, warp.reviewSectionMode, warp.imageMidline,
+                warp.previewWidth, warp.previewHeight, 0, BoundaryArcConstraints.none(), side, splitChains,
+                false, false, cancelled, locality);
+    }
+
+    /** Audit the complete piecewise-affine deep core after retained-edge recovery. */
+    static void auditStrictBorderCore(ManualHemisphereWarp2D candidate,
+            StrictBorderLocality locality, java.util.function.BooleanSupplier cancelled) {
+        checkCancellation(cancelled);
+        final var side = locality.side();
+        final var current = candidate.meshState.meshes.get(side);
+        if (current == null) return;
+        if (locality.reference().isEmpty()) throw new IllegalStateException("Missing Border core reference");
+        if (locality.coreTriangles().isEmpty()) return;
+        final List<SegmentBounds> candidateEdges = current.sourceEdgeBounds();
+        // Audit original patches even on the first, identity-based Border fit.
+        // Retriangulation cannot redefine which interior was protected.
+        for (var t : locality.coreTriangles()) {
+            checkCancellation(cancelled);
+            final var a = t.a();
+            final var b = t.b();
+            final var c = t.c();
+            requireOriginalCoreMap(candidate, locality, a);
+            requireOriginalCoreMap(candidate, locality, b);
+            requireOriginalCoreMap(candidate, locality, c);
+            int examined = 0;
+            for (var point : current.vertices) {
+                if ((examined++ & 255) == 0) checkCancellation(cancelled);
+                if (containsTriangle(a, b, c, point))
+                    requireOriginalCoreMap(candidate, locality, point);
+            }
+            for (var edge : List.of(new Segment(a, b), new Segment(b, c), new Segment(c, a))) {
+                final var bounds = SegmentBounds.of(edge.a(), edge.b());
+                for (SegmentBounds candidateEdge : candidateEdges) {
+                    if ((examined++ & 255) == 0) checkCancellation(cancelled);
+                    if (!bounds.mayIntersect(candidateEdge)) continue;
+                    final var crossings = new ArrayList<Double>();
+                    addSegmentIntersection(crossings, edge.a(), edge.b(), candidateEdge.start(), candidateEdge.end());
+                    for (var fraction : crossings) if (fraction >= 0 && fraction <= 1)
+                        requireOriginalCoreMap(candidate, locality,
+                                interpolate(edge.a(), edge.b(), fraction));
+                }
+            }
+        }
+    }
+
+    private static void requireOriginalCoreMap(ManualHemisphereWarp2D candidate,
+            StrictBorderLocality locality, Point2D source) {
+        if (distance(candidate.apply(locality.side(), source), locality.originalMap(source)) > 1e-6)
+            throw new IllegalArgumentException(
+                    "The strict Border would move a deep internal outline; adjust its points or Setup placement");
+    }
+
+    private static Set<Long> strictCoreEdges(List<Point2D> vertices, List<Triangle> triangles,
+            StrictBorderLocality locality, java.util.function.BooleanSupplier cancelled) {
+        final Set<Long> protectedEdges = new HashSet<>();
+        int examined = 0;
+        for (var edge : uniqueEdges(triangles)) {
+            if ((examined++ & 255) == 0) checkCancellation(cancelled);
+            if (locality.protectsEdge(vertices.get(edge.a()), vertices.get(edge.b())))
+                protectedEdges.add(edgeKey(edge.a(), edge.b()));
+        }
+        return protectedEdges;
+    }
+
+    private static ManualHemisphereWarp2D fitConstrainedOnce(
+            final Optional<ManualHemisphereWarp2D> prior,
+            final List<ManualWarpControl> controls,
+            final ManualWarpConstraints constraints,
+            final AtlasOrientation orientation,
+            final ReviewSectionMode mode,
+            final MidlineSegment midline,
+            final int width,
+            final int height,
+            final double boundaryTolerance,
+            final BoundaryArcConstraints.TargetProjector targetProjector,
+            final AtlasSide retainedSide,
+            final List<List<Point2D>> retainedChains,
+            final boolean allowRetainedRetopology,
+            final boolean continuationStep,
+            final java.util.function.BooleanSupplier cancelled,
+            final StrictBorderLocality locality) {
+        ManualWarpProgress.report(0, "Validating mesh constraints");
+        checkCancellation(cancelled);
+        Objects.requireNonNull(targetProjector, "targetProjector");
+        if (!Double.isFinite(boundaryTolerance) || boundaryTolerance < 0 || boundaryTolerance > 0.4)
+            throw new IllegalArgumentException(
+                    "Boundary fitting tolerance must be between zero and 0.4 preview pixels");
+        Objects.requireNonNull(prior);
+        Objects.requireNonNull(controls);
+        Objects.requireNonNull(constraints);
+        final var achievedAnchors = new ArrayList<>(constraints.boundaryAnchors());
+        constraints.validateControls(controls);
+        if (width < 2 || height < 2 || controls.isEmpty())
+            throw new IllegalArgumentException(
+                    "A constrained warp requires a valid preview and controls");
+        prior.ifPresent(
+                w -> {
+                    if (w.orientation != orientation
+                            || w.reviewSectionMode != mode
+                            || w.previewWidth != width
+                            || w.previewHeight != height
+                            || !w.imageMidline.equals(midline))
+                        throw new IllegalArgumentException(
+                                "The installed field belongs to a different review frame");
+                });
+        final var outline = prior.map(w -> w.meshState.outline).orElse(null);
+        final var midlinePath =
+                prior.map(w -> w.imageMidlinePath)
+                        .orElse(List.of(midline.dorsal(), midline.ventral()));
+        if (!orientation.confirmed())
+            throw new IllegalArgumentException("Confirm atlas orientation first");
+        final Set<String> ids =
+                controls.stream()
+                        .map(ManualWarpControl::id)
+                        .collect(java.util.stream.Collectors.toSet());
+        if (ids.size() != controls.size() || !ids.containsAll(constraints.anchoredControlIds()))
+            throw new IllegalArgumentException(
+                    "Warp constraints must reference unique active controls");
+        final double diagonal = Math.hypot(width, height);
+        final long start = System.nanoTime();
+        final EnumMap<AtlasSide, MeshSide> meshes = new EnumMap<>(AtlasSide.class);
+        final int sidesToFit = (int) controls.stream().map(ManualWarpControl::atlasSide).distinct().count();
+        int completedSides = 0;
+        ManualWarpProgress.report(5, "Preparing the constrained mesh topology");
+        for (AtlasSide side : AtlasSide.values()) {
+            final var sideControls = controls.stream().filter(c -> c.atlasSide() == side).toList();
+            if (sideControls.isEmpty()) continue;
+            requireTypedCapacity(side, sideControls);
+            final MeshSide baseline = prior.map(w -> w.meshState.meshes.get(side)).orElseGet(() ->
+                    locality == null || locality.side() != side ? null : locality.reference()
+                            .map(saved -> new MeshSide(saved, midline, diagonal,
+                                    new ManualWarpConstraints(Set.of(), List.of(), Set.of()),
+                                    ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING)).orElse(null));
+            final boolean requestedMove =
+                    sideControls.stream()
+                                    .anyMatch(
+                                            c ->
+                                                    constraints
+                                                                    .anchoredControlIds()
+                                                                    .contains(c.id())
+                                                            && distance(
+                                                                            baseline == null
+                                                                                    ? c
+                                                                                            .sourcePoint()
+                                                                                    : baseline
+                                                                                            .apply(
+                                                                                                    c
+                                                                                                            .sourcePoint()),
+                                                                            c.targetPoint())
+                                                                    > 1e-9)
+                            || constraints.boundaryAnchors().stream()
+                                    .anyMatch(
+                                            a ->
+                                                    a.side() == side
+                                                            && distance(
+                                                                            baseline == null
+                                                                                    ? a.source()
+                                                                                    : baseline
+                                                                                            .apply(
+                                                                                                    a
+                                                                                                            .source()),
+                                                                            a.target())
+                                                                    > 1e-9);
+            final var extentPoints = new ArrayList<>(domainExtentPoints(
+                    sideControls, constraints.boundaryAnchors(), side));
+            if (locality != null && locality.side() == side)
+                locality.exteriorPaths().forEach(extentPoints::addAll);
+            final Domain domain =
+                    baseline == null
+                            ? (mode.hasJoinedSeam()
+                                    ? Domain.previewFlexible(width, height, midline,
+                                            imageSideFor(side, orientation), extentPoints)
+                                    : Domain.disjoinedFlexible(width, height, midline,
+                                            extentPoints))
+                            : new Domain(baseline.polygon, baseline.boundarySegments, midline);
+            for (var c : sideControls)
+                MeshSide.validateControl(
+                        c, side, imageSideFor(side, orientation), domain, width, height, diagonal,
+                        ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING);
+            final MeshTopology base =
+                    baseline == null
+                            ? MeshSide.buildTopology(domain, sideControls, diagonal, width, height)
+                            : new MeshTopology(
+                                    baseline.vertices,
+                                    baseline.triangles,
+                                    baseline.edges,
+                                    baseline.fixed,
+                                    HarmonicSystem.create(
+                                            baseline.vertices, baseline.edges, baseline.fixed));
+            final Set<Integer> retainedBaseVertices = new HashSet<>();
+            if (baseline != null && boundaryTolerance == 0)
+                for (var anchor : constraints.boundaryAnchors())
+                    if (anchor.side() == side
+                            && distance(baseline.apply(anchor.source()), anchor.target()) < 1e-8)
+                        retainedBaseVertices.add(
+                                MeshSide.findExactVertex(base.vertices(), anchor.source()));
+            retainedBaseVertices.remove(-1);
+            final List<Edge> retainedEdges =
+                    base.edges().stream()
+                            .filter(
+                                    e ->
+                                            retainedBaseVertices.contains(e.a())
+                                                    && retainedBaseVertices.contains(e.b()))
+                            .toList();
+            final List<Point2D> vertices = new ArrayList<>(base.vertices());
+            final List<Triangle> triangles = new ArrayList<>(base.triangles());
+            final List<Point2D> insertions =
+                    new ArrayList<>(
+                            sideControls.stream().map(ManualWarpControl::sourcePoint).toList());
+            constraints.boundaryAnchors().stream()
+                    .filter(a -> a.side() == side)
+                    .forEach(a -> insertions.add(a.source()));
+            for (Point2D point : insertions) {
+                if (MeshSide.findExactVertex(vertices, point) >= 0) continue;
+                vertices.add(point);
+                insertInteriorVertex(triangles, vertices, vertices.size() - 1);
+                if (triangles.size() > MAXIMUM_MESH_TRIANGLES)
+                    throw new IllegalArgumentException(
+                            "The requested boundary exceeds the mesh detail limit");
+            }
+            if (side == retainedSide && !retainedChains.isEmpty())
+                recoverRetainedEdges(triangles, vertices, base, retainedChains);
+            final boolean hasRequestedMove = requestedMove;
+            final Set<Integer> retainedBorder = new HashSet<>(retainedBaseVertices);
+            if (hasRequestedMove) {
+                // Sample fixed workspace edges as well as the interior. Otherwise
+                // a single corner can fan across the entire image in thin triangles.
+                for (var segment : domain.segments) {
+                    final int pieces =
+                            Math.max(
+                                    1,
+                                    (int)
+                                            Math.ceil(
+                                                    distance(segment.a(), segment.b())
+                                                            / (diagonal * .035)));
+                    if (pieces > MAXIMUM_MESH_TRIANGLES / 2)
+                        throw new IllegalArgumentException(
+                                "The requested placement exceeds the mesh detail capacity");
+                    for (int k = 1; k < pieces; k++) {
+                        final double f = (double) k / pieces;
+                        final var point =
+                                new Point2D(
+                                        segment.a().x() + f * (segment.b().x() - segment.a().x()),
+                                        segment.a().y() + f * (segment.b().y() - segment.a().y()));
+                        if (MeshSide.findExactVertex(vertices, point) < 0) {
+                            vertices.add(point);
+                            insertInteriorVertex(triangles, vertices, vertices.size() - 1);
+                        }
+                    }
+                }
+            }
+            if (locality != null && locality.side() == side && locality.reference().isEmpty()) {
+                locality.captureReference(new SideSnapshot(side, imageSideFor(side, orientation),
+                        domain.polygon, vertices.stream().map(p -> new VertexSnapshot(p, 0, 0,
+                                domain.segments.stream().anyMatch(e ->
+                                        distancePointSegment(p, e.a(), e.b()) <= MESH_EPSILON))).toList(),
+                        triangles.stream().map(t -> new TriangleIndices(t.a(), t.b(), t.c())).toList(),
+                        sideControls.stream().map(c -> new ManualWarpControl(c.id(), c.atlasSide(),
+                                c.origin(), c.groupId(), c.structureAcronym(), c.sourcePoint(), c.sourcePoint())).toList(),
+                        false));
+            }
+            // A new grid handle can subdivide an accepted arc. Its new
+            // vertex inherits the approved interpolation, never a free target.
+            for (int i = base.vertices().size(); i < vertices.size(); i++) {
+                final var point = vertices.get(i);
+                if (retainedEdges.stream()
+                        .anyMatch(
+                                e ->
+                                        distancePointSegment(
+                                                        point,
+                                                        base.vertices().get(e.a()),
+                                                        base.vertices().get(e.b()))
+                                                <= 1e-8)) {
+                    retainedBorder.add(i);
+                    if (achievedAnchors.stream()
+                            .noneMatch(a -> a.side() == side && distance(a.source(), point) < 1e-8))
+                        achievedAnchors.add(
+                                new ManualWarpConstraints.BoundaryAnchor(
+                                        side, point, baseline.apply(point)));
+                }
+            }
+            // Metadata-only edits preserve every affine patch. During an Interior
+            // move, condition free patches while protecting every accepted arc edge.
+            final boolean hasDenseBaseline = prior.isPresent()
+                    && prior.get().constraintState != null
+                    && prior.get().constraints().boundaryAnchors().stream().anyMatch(a -> a.side() == side);
+            final boolean conditionTopology =
+                    locality == null && hasRequestedMove && retainedEdges.isEmpty()
+                            && !hasDenseBaseline && !continuationStep
+                            && !(baseline != null && boundaryTolerance > 0);
+            if (hasRequestedMove && boundaryTolerance == 0 && !retainedEdges.isEmpty()) {
+                final Set<Long> protectedEdges = new HashSet<>();
+                for (var edge : uniqueEdges(triangles))
+                    if (retainedEdges.stream().anyMatch(retained ->
+                            distancePointSegment(vertices.get(edge.a()), base.vertices().get(retained.a()),
+                                    base.vertices().get(retained.b())) <= 1e-8
+                            && distancePointSegment(vertices.get(edge.b()), base.vertices().get(retained.a()),
+                                    base.vertices().get(retained.b())) <= 1e-8))
+                        protectedEdges.add(edgeKey(edge.a(), edge.b()));
+                if (allowRetainedRetopology && locality == null)
+                    legalizeRequestedTopology(triangles, vertices, protectedEdges);
+                final Map<Integer, Point2D> requestedTargets = new HashMap<>();
+                for (var c : sideControls)
+                    if (constraints.anchoredControlIds().contains(c.id()))
+                        putConstraint(requestedTargets, MeshSide.findExactVertex(vertices, c.sourcePoint()), c.targetPoint());
+                for (var a : achievedAnchors)
+                    if (a.side() == side)
+                        putConstraint(requestedTargets, MeshSide.findExactVertex(vertices, a.source()), a.target());
+                refineConstrainedChords(vertices, triangles, requestedTargets, protectedEdges, false,
+                        allowRetainedRetopology && locality == null);
+            }
+            if (conditionTopology) legalizeRequestedTopology(triangles, vertices);
+            final boolean warmCurveRefinement = hasRequestedMove
+                    && baseline != null && boundaryTolerance > 0;
+            if (conditionTopology || (warmCurveRefinement && allowRetainedRetopology && locality == null)) {
+                final Map<Integer, Point2D> requestedTargets = new HashMap<>();
+                for (var c : sideControls)
+                    if (constraints.anchoredControlIds().contains(c.id()))
+                        putConstraint(
+                                requestedTargets,
+                                MeshSide.findExactVertex(vertices, c.sourcePoint()),
+                                c.targetPoint());
+                for (var a : achievedAnchors)
+                    if (a.side() == side)
+                        putConstraint(
+                                requestedTargets,
+                                MeshSide.findExactVertex(vertices, a.source()),
+                                a.target());
+                if (conditionTopology) {
+                    refineConstrainedChords(vertices, triangles, requestedTargets);
+                    legalizeRequestedTopology(triangles, vertices);
+                } else {
+                    // A new dense anchor can turn a free mesh triangle into
+                    // three constrained corners. Supply free chord vertices
+                    // so a concavity may change without reversing that triangle.
+                    // First subdivide constrained chords. The achieved guide
+                    // is then conditioned in both coordinate systems below.
+                    for (int i = 0; i < vertices.size(); i++) {
+                        final var point = vertices.get(i);
+                        if (domain.segments.stream().anyMatch(edge ->
+                                distancePointSegment(point, edge.a(), edge.b()) <= MESH_EPSILON))
+                            putConstraint(requestedTargets, i, point);
+                    }
+                    refineConstrainedChords(vertices, triangles, requestedTargets,
+                            Set.of(), false, false);
+                }
+            }
+            if (locality != null && locality.side() == side && locality.usesConformingExterior()
+                    && (hasRequestedMove || baseline == null)) {
+                for (var path : locality.exteriorPaths()) for (var point : path) {
+                    checkCancellation(cancelled);
+                    if (MeshSide.findExactVertex(vertices, point) >= 0) continue;
+                    if (triangles.size() + 2 > MAXIMUM_MESH_TRIANGLES)
+                        throw new IllegalArgumentException("The requested boundary exceeds the mesh detail limit");
+                    vertices.add(point);
+                    insertInteriorVertex(triangles, vertices, vertices.size() - 1);
+                }
+                final Set<Long> protectedEdges = strictCoreEdges(vertices, triangles, locality, cancelled);
+                for (var edge : uniqueEdges(triangles))
+                    if (retainedEdges.stream().anyMatch(retained ->
+                            distancePointSegment(vertices.get(edge.a()), base.vertices().get(retained.a()),
+                                    base.vertices().get(retained.b())) <= 1e-8
+                            && distancePointSegment(vertices.get(edge.b()), base.vertices().get(retained.a()),
+                                    base.vertices().get(retained.b())) <= 1e-8))
+                        protectedEdges.add(edgeKey(edge.a(), edge.b()));
+                legalizeRequestedTopology(triangles, vertices, protectedEdges,
+                        baseline == null ? null : vertices.stream().map(baseline::apply).toList());
+                recoverStrictExterior(triangles, vertices, locality.exteriorPaths(), protectedEdges, cancelled);
+                final Map<Integer, Point2D> requestedTargets = new HashMap<>();
+                for (var c : sideControls) if (constraints.anchoredControlIds().contains(c.id()))
+                    putConstraint(requestedTargets, MeshSide.findExactVertex(vertices, c.sourcePoint()), c.targetPoint());
+                for (var a : achievedAnchors) if (a.side() == side)
+                    putConstraint(requestedTargets, MeshSide.findExactVertex(vertices, a.source()), a.target());
+                for (int i = 0; i < vertices.size(); i++) {
+                    final var point = vertices.get(i);
+                    if (locality.inCore(point)) putConstraint(requestedTargets, i, locality.originalMap(point));
+                    if (domain.segments.stream().anyMatch(edge ->
+                            distancePointSegment(point, edge.a(), edge.b()) <= MESH_EPSILON))
+                        putConstraint(requestedTargets, i, point);
+                }
+                refineConstrainedChords(vertices, triangles, requestedTargets, protectedEdges, false, false);
+                protectedEdges.addAll(strictCoreEdges(vertices, triangles, locality, cancelled));
+                if (baseline == null) legalizeRequestedTopology(triangles, vertices, protectedEdges);
+                else legalizeRequestedTopology(triangles, vertices.stream().map(baseline::apply).toList(),
+                        protectedEdges, vertices);
+            }
+            final List<Edge> edges = uniqueEdges(triangles);
+            final double[] baselineX = new double[vertices.size()],
+                    baselineY = new double[vertices.size()];
+            final List<Point2D> installed = new ArrayList<>();
+            for (int i = 0; i < vertices.size(); i++) {
+                final Point2D p = vertices.get(i);
+                if (baseline != null) {
+                    if (i < baseline.vertices.size()
+                            && vertices.get(i).equals(baseline.vertices.get(i))) {
+                        baselineX[i] = baseline.displacementX[i];
+                        baselineY[i] = baseline.displacementY[i];
+                    } else {
+                        final Point2D q = baseline.apply(p);
+                        baselineX[i] = q.x() - p.x();
+                        baselineY[i] = q.y() - p.y();
+                    }
+                }
+                installed.add(new Point2D(p.x() + baselineX[i], p.y() + baselineY[i]));
+            }
+            if (warmCurveRefinement && allowRetainedRetopology && retainedEdges.isEmpty()
+                    && locality == null) {
+                // Dense samples can create thin fans in an otherwise valid
+                // endpoint guide. Flip only edges whose replacement triangles
+                // remain positive in both source and achieved coordinates.
+                legalizeRequestedTopology(triangles, installed, Set.of(), vertices);
+            }
+            final Map<Integer, Point2D> targets = new HashMap<>();
+            for (var c : sideControls)
+                if (constraints.anchoredControlIds().contains(c.id()))
+                    putConstraint(
+                            targets,
+                            MeshSide.findExactVertex(vertices, c.sourcePoint()),
+                            c.targetPoint());
+            for (var a : achievedAnchors)
+                if (a.side() == side)
+                    putConstraint(
+                            targets, MeshSide.findExactVertex(vertices, a.source()), a.target());
+            final boolean[] soft = new boolean[vertices.size()];
+            if (boundaryTolerance > 0)
+                for (var a : constraints.boundaryAnchors())
+                    if (a.side() == side)
+                        soft[MeshSide.findExactVertex(vertices, a.source())] = true;
+            for (var c : sideControls)
+                if (constraints.anchoredControlIds().contains(c.id()))
+                    soft[MeshSide.findExactVertex(vertices, c.sourcePoint())] = false;
+            for (int i : retainedBorder) soft[i] = false;
+            if (boundaryTolerance > 0 && !conditionTopology) {
+                // Warm refinement starts from the achieved field. Reusing the
+                // original tangential targets here would undo its valid local fit.
+                final double[] px = new double[vertices.size()], py = new double[vertices.size()];
+                for (int i = 0; i < px.length; i++) {
+                    px[i] = installed.get(i).x();
+                    py[i] = installed.get(i).y();
+                }
+                final Map<Integer, Point2D> hardTargets = new HashMap<>();
+                targets.forEach((i, target) -> { if (!soft[i]) hardTargets.put(i, target); });
+                targetProjector.project(side, vertices, px, py, soft, targets, boundaryTolerance);
+                targets.putAll(hardTargets);
+            }
+            ManualWarpProgress.report(18, "Mesh topology and fixed Border constraints prepared");
+            final boolean[] permanent = new boolean[vertices.size()];
+            final boolean[] protectedCore = new boolean[vertices.size()];
+            if (locality != null && locality.side() == side) {
+                // Reuse the original core; a later mesh must not reclassify a
+                // moving transition vertex or release a formerly fixed patch.
+                for (int i = 0; i < vertices.size(); i++)
+                    protectedCore[i] = locality.inCore(vertices.get(i));
+                for (int i = 0; i < vertices.size(); i++) if (protectedCore[i]) {
+                    final var expected = locality.originalMap(vertices.get(i));
+                    if (distance(expected, installed.get(i)) > 1e-6)
+                        throw new IllegalArgumentException(
+                                "The strict Border cannot move deep internal outlines; adjust the outer points or Setup placement");
+                    final var requested = targets.get(i);
+                    if (requested != null && distance(expected, requested) > 1e-6)
+                        throw new IllegalArgumentException(
+                                "A Border constraint conflicts with the protected deep interior");
+                }
+            }
+            final List<Point2D> moved = new ArrayList<>();
+            for (int i = 0; i < vertices.size(); i++) {
+                final Point2D point = vertices.get(i);
+                permanent[i] =
+                        domain.segments.stream()
+                                .anyMatch(
+                                        e ->
+                                                distancePointSegment(point, e.a(), e.b())
+                                                        <= MESH_EPSILON);
+                if (permanent[i]) {
+                    putConstraint(targets, i, point);
+                    soft[i] = false;
+                }
+                if (targets.containsKey(i)) {
+                    permanent[i] = true;
+                    if ((hasRequestedMove || boundaryTolerance > 0)
+                            && distance(installed.get(i), targets.get(i)) > 1e-9)
+                        moved.add(installed.get(i));
+                }
+            }
+            RuntimeException failure = null;
+            MeshSide solved = null;
+            final Set<java.util.BitSet> attemptedSupports = new HashSet<>();
+            influenceSearch:
+            for (double fraction : new double[] {0.08, 0.14, 0.25, 0.50, 1.0}) {
+                checkCancellation(cancelled);
+                final boolean[] fixed = permanent.clone();
+                for (int i = 0; i < fixed.length; i++) if (protectedCore[i]) fixed[i] = true;
+                final double[] rx = new double[vertices.size()], ry = new double[vertices.size()];
+                for (int i = 0; i < vertices.size(); i++) {
+                    final Point2D point = installed.get(i);
+                    if (targets.containsKey(i)) {
+                        rx[i] = targets.get(i).x() - point.x();
+                        ry[i] = targets.get(i).y() - point.y();
+                    } else if (fraction < 1.0
+                            && moved.stream()
+                                    .noneMatch(p -> distance(p, point) <= fraction * diagonal)) {
+                        fixed[i] = true;
+                    }
+                }
+                final var support = new java.util.BitSet(fixed.length);
+                for (int i = 0; i < fixed.length; i++) if (fixed[i]) support.set(i);
+                if (!attemptedSupports.add(support)) continue;
+                try {
+                    if (conditionTopology)
+                        for (int i = 0; i < vertices.size(); i++) {
+                            rx[i] += baselineX[i];
+                            ry[i] += baselineY[i];
+                        }
+                    final double[][] residual =
+                            moved.isEmpty()
+                                    ? new double[2][vertices.size()]
+                                    : solveHarmonic(
+                                            HarmonicSystem.finiteElement(
+                                                    conditionTopology ? vertices : installed,
+                                                    triangles, fixed),
+                                            rx,
+                                            ry);
+                    if (conditionTopology && !moved.isEmpty())
+                        for (int i = 0; i < vertices.size(); i++) {
+                            residual[0][i] -= baselineX[i];
+                            residual[1][i] -= baselineY[i];
+                        }
+                    if (!moved.isEmpty())
+                        relaxFreeVertices(
+                                vertices,
+                                triangles,
+                                installed,
+                                residual,
+                                fixed,
+                                soft,
+                                targets,
+                                boundaryTolerance,
+                                domain,
+                                side,
+                                targetProjector,
+                                boundaryTolerance > 0 || retainedEdges.isEmpty() || allowRetainedRetopology,
+                                boundaryTolerance == 0 || !allowRetainedRetopology, cancelled);
+                    for (var target : targets.entrySet()) {
+                        final int i = target.getKey();
+                        final double error =
+                                Math.hypot(
+                                        installed.get(i).x()
+                                                + residual[0][i]
+                                                - target.getValue().x(),
+                                        installed.get(i).y()
+                                                + residual[1][i]
+                                                - target.getValue().y());
+                        if (error > (soft[i] ? boundaryTolerance : 0) + 1e-6)
+                            throw new IllegalArgumentException(
+                                    "The requested constraint at " + vertices.get(i)
+                                            + " has residual " + error + " (allowed "
+                                            + (soft[i] ? boundaryTolerance : 0) + ")");
+                    }
+                    final List<VertexSnapshot> saved = new ArrayList<>();
+                    for (int i = 0; i < vertices.size(); i++)
+                        saved.add(
+                                new VertexSnapshot(
+                                        vertices.get(i),
+                                        baselineX[i] + residual[0][i],
+                                        baselineY[i] + residual[1][i],
+                                        permanent[i]));
+            final List<ManualWarpControl> effective = new ArrayList<>();
+                    for (var c : sideControls) {
+                        int v = MeshSide.findExactVertex(vertices, c.sourcePoint());
+                        var value = saved.get(v);
+                        effective.add(
+                                new ManualWarpControl(
+                                        c.id(),
+                                        c.atlasSide(),
+                                        c.origin(),
+                                        c.groupId(),
+                                        c.structureAcronym(),
+                                        c.sourcePoint(),
+                                        new Point2D(
+                                                c.sourcePoint().x() + value.displacementX(),
+                                                c.sourcePoint().y() + value.displacementY())));
+                    }
+                    final var candidateAnchors =
+                            new ArrayList<ManualWarpConstraints.BoundaryAnchor>();
+                    for (var a : achievedAnchors) {
+                        if (a.side() != side) {
+                            candidateAnchors.add(a);
+                            continue;
+                        }
+                        final int i = MeshSide.findExactVertex(vertices, a.source());
+                        final var target =
+                                new Point2D(
+                                        a.source().x() + saved.get(i).displacementX(),
+                                        a.source().y() + saved.get(i).displacementY());
+                        candidateAnchors.add(
+                                new ManualWarpConstraints.BoundaryAnchor(side, a.source(), target));
+                    }
+                    solved =
+                            new MeshSide(
+                                    new SideSnapshot(
+                                            side,
+                                            imageSideFor(side, orientation),
+                                            domain.polygon,
+                                            saved,
+                                            triangles.stream()
+                                                    .map(
+                                                            t ->
+                                                                    new TriangleIndices(
+                                                                            t.a(), t.b(), t.c()))
+                                                    .toList(),
+                                            effective,
+                                            false),
+                                    midline,
+                                    diagonal,
+                                    new ManualWarpConstraints(
+                                            constraints.anchoredControlIds(),
+                                            candidateAnchors,
+                                            constraints.releasedBorderControlIds()),
+                                    ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING);
+                    solved.audit(diagonal);
+                    auditRetainedEdges(baseline, solved, retainedEdges);
+                    achievedAnchors.clear();
+                    achievedAnchors.addAll(candidateAnchors);
+                    break influenceSearch;
+                } catch (RuntimeException unsafe) {
+                    if (unsafe instanceof java.util.concurrent.CancellationException) throw unsafe;
+                    failure = unsafe;
+                    solved = null;
+                }
+            }
+            if (solved == null) throw Objects.requireNonNull(failure);
+            meshes.put(side, solved);
+            completedSides++;
+            ManualWarpProgress.report(18 + 70 * completedSides / Math.max(1, sidesToFit),
+                    side.name().toLowerCase() + " mesh passed fold, overlap, inverse, and retained-edge checks");
+        }
+        final List<ManualWarpControl> effective =
+                meshes.values().stream().flatMap(m -> m.controls.stream()).toList();
+        final MeshState state =
+                outline == null
+                        ? new MeshState(
+                                width,
+                                height,
+                                orientation,
+                                mode,
+                                midline,
+                                midlinePath,
+                                meshes,
+                                effective)
+                        : new MeshState(
+                                outline, orientation, midline, midlinePath, meshes, effective);
+        if (state.triangleCount() > MAXIMUM_MESH_TRIANGLES)
+            throw new IllegalArgumentException("Warp mesh exceeds its detail limit");
+        ManualWarpProgress.report(95, "Checking complete mesh coverage and inverse mapping");
+        final MeshAudit audit = state.audit(diagonal);
+        final var achievedConstraints =
+                new ManualWarpConstraints(
+                        constraints.anchoredControlIds(),
+                        achievedAnchors,
+                        constraints.releasedBorderControlIds());
+        final Diagnostics diagnostics =
+                new Diagnostics(
+                        FLEXIBLE_ALGORITHM_REVISION,
+                        PIXEL_CENTER_CONVENTION,
+                        orientation,
+                        midline,
+                        width,
+                        height,
+                        1.0,
+                        (int)
+                                effective.stream()
+                                        .filter(c -> c.atlasSide() == AtlasSide.LEFT)
+                                        .count(),
+                        (int)
+                                effective.stream()
+                                        .filter(c -> c.atlasSide() == AtlasSide.RIGHT)
+                                        .count(),
+                        audit.minimumDeterminant(),
+                        audit.minimumSingularValue(),
+                        audit.maximumSingularValue(),
+                        audit.maximumAnisotropy(),
+                        audit.maximumDisplacement(),
+                        audit.maximumRoundTripError(),
+                        constraintHash(state.contentSha256(), achievedConstraints, ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING),
+                        state.triangleCount(),
+                        outline == null ? "" : outline.contentSha256(),
+                        System.nanoTime() - start);
+        final var result = new ManualHemisphereWarp2D(
+                orientation,
+                mode,
+                midline,
+                midlinePath,
+                width,
+                height,
+                1.0,
+                diagnostics,
+                state,
+                achievedConstraints);
+        if (locality != null) auditStrictBorderCore(result, locality, cancelled);
+        return result;
+    }
+
+    private static List<List<Point2D>> splitRetainedChains(
+            final MeshSide baseline, final List<List<Point2D>> chains) {
+        if (baseline == null) throw new IllegalArgumentException("No installed side to retain");
+        final List<List<Point2D>> result = new ArrayList<>();
+        for (var chain : chains) {
+            final List<Point2D> split = new ArrayList<>();
+            for (int k = 1; k < chain.size(); k++) {
+                final var a = chain.get(k-1); final var b = chain.get(k);
+                final List<Double> fractions = new ArrayList<>(List.of(0.0,1.0));
+                for (var edge : baseline.edges) {
+                    final var c = baseline.vertices.get(edge.a());
+                    final var d = baseline.vertices.get(edge.b());
+                    if (Math.max(c.x(),d.x()) < Math.min(a.x(),b.x()) - MESH_EPSILON
+                            || Math.min(c.x(),d.x()) > Math.max(a.x(),b.x()) + MESH_EPSILON
+                            || Math.max(c.y(),d.y()) < Math.min(a.y(),b.y()) - MESH_EPSILON
+                            || Math.min(c.y(),d.y()) > Math.max(a.y(),b.y()) + MESH_EPSILON) continue;
+                    addSegmentIntersection(fractions,a,b,c,d);
+                }
+                fractions.sort(Double::compareTo);
+                for (double fraction : uniqueParameters(fractions)) {
+                    final var point = fraction == 0 ? a : fraction == 1 ? b : interpolate(a,b,fraction);
+                    if (split.isEmpty() || distance(split.get(split.size()-1),point)>MESH_EPSILON)
+                        split.add(point);
+                }
+            }
+            result.add(List.copyOf(split));
+        }
+        return List.copyOf(result);
+    }
+
+    /** Recover contour edges only inside one original affine triangle. Flipping a
+     * diagonal there preserves the entire installed field, including its inverse. */
+    private static void recoverRetainedEdges(
+            final List<Triangle> triangles, final List<Point2D> vertices,
+            final MeshTopology baseline, final List<List<Point2D>> chains) {
+        final var index = TriangleSpatialIndex.source(baseline.vertices(), baseline.triangles());
+        final Map<Triangle, List<Integer>> patches = new HashMap<>();
+        for (int i = 0; i < triangles.size(); i++) {
+            final var t = triangles.get(i);
+            final var a = vertices.get(t.a()); final var b = vertices.get(t.b()); final var c = vertices.get(t.c());
+            final var patch = index.locate(new Point2D((a.x()+b.x()+c.x())/3, (a.y()+b.y()+c.y())/3));
+            if (patch == null) throw new IllegalArgumentException("Retained border left the installed mesh");
+            for (var point : List.of(a, b, c))
+                if (!withinAffinePatch(point, patch, baseline.vertices()))
+                    throw new IllegalArgumentException("A retained contour subdivision crosses an installed affine patch");
+            patches.computeIfAbsent(patch, ignored -> new ArrayList<>()).add(i);
+        }
+        final Set<Long> protectedEdges = new HashSet<>();
+        final Set<Long> edges = new HashSet<>();
+        for (var e : uniqueEdges(triangles)) edges.add(edgeKey(e.a(), e.b()));
+        for (var chain : chains) for (int k = 1; k < chain.size(); k++) {
+            final int first = MeshSide.findExactVertex(vertices, chain.get(k-1));
+            final int last = MeshSide.findExactVertex(vertices, chain.get(k));
+            if (first == last) continue;
+            final var a = vertices.get(first); final var b = vertices.get(last);
+            final List<Integer> along = new ArrayList<>();
+            for (int v = 0; v < vertices.size(); v++)
+                if (distancePointSegment(vertices.get(v), a, b) <= MESH_EPSILON) along.add(v);
+            along.sort(java.util.Comparator.comparingDouble(v -> distance(a, vertices.get(v))));
+            for (int j = 1; j < along.size(); j++) {
+                final int u = along.get(j-1), v = along.get(j);
+                final long wanted = edgeKey(u, v);
+                if (!edges.contains(wanted)) {
+                    final var p = vertices.get(u); final var q = vertices.get(v);
+                    final var patch = index.locate(new Point2D((p.x()+q.x())/2, (p.y()+q.y())/2));
+                    final var local = patches.get(patch);
+                    if (local == null) throw new IllegalArgumentException("No affine patch contains the accepted border");
+                    recoverRetainedEdge(triangles, vertices, local, protectedEdges, edges, u, v);
+                }
+                protectedEdges.add(wanted);
+            }
+        }
+    }
+
+    private static boolean withinAffinePatch(
+            final Point2D point, final Triangle patch, final List<Point2D> vertices) {
+        final var a = vertices.get(patch.a());
+        final var b = vertices.get(patch.b());
+        final var c = vertices.get(patch.c());
+        return containsTriangle(a, b, c, point, 0)
+                || distancePointSegment(point, a, b) <= MESH_EPSILON
+                || distancePointSegment(point, b, c) <= MESH_EPSILON
+                || distancePointSegment(point, c, a) <= MESH_EPSILON;
+    }
+
+    private static void recoverRetainedEdge(
+            final List<Triangle> triangles, final List<Point2D> points,
+            final List<Integer> local, final Set<Long> protectedEdges,
+            final Set<Long> edges, final int u, final int v) {
+        recoverRetainedEdge(triangles, points, local, protectedEdges, edges, u, v, () -> false);
+    }
+
+    private static void recoverRetainedEdge(
+            final List<Triangle> triangles, final List<Point2D> points,
+            final List<Integer> local, final Set<Long> protectedEdges,
+            final Set<Long> edges, final int u, final int v,
+            final java.util.function.BooleanSupplier cancelled) {
+        final long wanted = edgeKey(u,v);
+        final var p = points.get(u); final var q = points.get(v);
+        // Bound work even for a highly detailed crossed strip. The complete
+        // request fails closed if edge recovery exceeds this traversal budget.
+        final long maximumPasses = Math.min(Math.max(16L, 2L * local.size() * local.size()),
+                Math.max(16L, 2_000_000L / Math.max(1, local.size())));
+        boolean preferredFlips = true;
+        for (long pass=0; pass < maximumPasses; pass++) {
+            if ((pass & 15) == 0) checkCancellation(cancelled);
+            if (edges.contains(wanted)) return;
+            final Map<Long,List<Integer>> incident = new TreeMap<>();
+            for (int i : local) {
+                if ((i & 1023) == 0) checkCancellation(cancelled);
+                final var t = triangles.get(i);
+                for (var e : List.of(new Edge(t.a(),t.b()),new Edge(t.b(),t.c()),new Edge(t.c(),t.a())))
+                    incident.computeIfAbsent(edgeKey(e.a(),e.b()), ignored -> new ArrayList<>()).add(i);
+            }
+            boolean changed = false;
+            for (var entry : incident.entrySet()) {
+                if (entry.getValue().size()!=2 || protectedEdges.contains(entry.getKey())) continue;
+                final int i=entry.getValue().get(0), j=entry.getValue().get(1);
+                final var shared=sharedEdge(triangles.get(i),triangles.get(j));
+                final var a=points.get(shared.a()); final var b=points.get(shared.b());
+                if (!strictlyCrosses(p,q,a,b)) continue;
+                final int x=oppositeVertex(triangles.get(i),shared), y=oppositeVertex(triangles.get(j),shared);
+                final var c=points.get(x); final var d=points.get(y);
+                if (!strictlyCrosses(a,b,c,d)
+                        || Math.abs(cross(c,d,a))<=MESH_MIN_TRIANGLE_AREA
+                        || Math.abs(cross(c,d,b))<=MESH_MIN_TRIANGLE_AREA) continue;
+                // Prefer a flip that removes the crossing; later passes also
+                // allow intermediate flips for a non-convex crossed strip.
+                if (preferredFlips && strictlyCrosses(p,q,c,d)) continue;
+                triangles.set(i,orientedByGeometry(x,y,shared.a(),points));
+                triangles.set(j,orientedByGeometry(y,x,shared.b(),points));
+                edges.remove(entry.getKey()); edges.add(edgeKey(x,y));
+                changed=true; break;
+            }
+            if (!changed) {
+                if (!preferredFlips) break;
+                // The preferred-flip scan found no change. Repeating that same
+                // scan cannot help; advance directly to the general-flip phase.
+                preferredFlips = false;
+            }
+        }
+        if (!edges.contains(wanted)) throw new IllegalArgumentException(
+                "Could not preserve the complete accepted border as mesh edges");
+    }
+
+    /** The actual exterior is a mesh edge, so its two sides can bend independently. */
+    private static void recoverStrictExterior(List<Triangle> triangles, List<Point2D> vertices,
+            List<List<Point2D>> paths, Set<Long> protectedEdges,
+            java.util.function.BooleanSupplier cancelled) {
+        final Set<Long> edges = new HashSet<>();
+        for (var e : uniqueEdges(triangles)) edges.add(edgeKey(e.a(), e.b()));
+        for (var path : paths) for (int k = 1; k < path.size(); k++) {
+            checkCancellation(cancelled);
+            final var a = path.get(k - 1);
+            final var b = path.get(k);
+            final var along = new ArrayList<Integer>();
+            for (int v = 0; v < vertices.size(); v++)
+                if (distancePointSegment(vertices.get(v), a, b) <= MESH_EPSILON) along.add(v);
+            along.sort(java.util.Comparator.comparingDouble(v -> distance(a, vertices.get(v))));
+            for (int j = 1; j < along.size(); j++) {
+                final int u = along.get(j - 1), v = along.get(j);
+                if (!edges.contains(edgeKey(u, v))) {
+                    final var strip = new ArrayList<Integer>();
+                    final var p = vertices.get(u); final var q = vertices.get(v);
+                    for (int t = 0; t < triangles.size(); t++) {
+                        if ((t & 255) == 0) checkCancellation(cancelled);
+                        final var triangle = triangles.get(t);
+                        final var x = vertices.get(triangle.a());
+                        final var y = vertices.get(triangle.b());
+                        final var z = vertices.get(triangle.c());
+                        if (withinAffinePatch(p, triangle, vertices) || withinAffinePatch(q, triangle, vertices)
+                                || strictlyCrosses(p, q, x, y) || strictlyCrosses(p, q, y, z)
+                                || strictlyCrosses(p, q, z, x)) strip.add(t);
+                    }
+                    recoverRetainedEdge(triangles, vertices, strip, protectedEdges, edges, u, v, cancelled);
+                }
+                protectedEdges.add(edgeKey(u, v));
+            }
+        }
+    }
+
+    private static boolean strictlyCrosses(Point2D a, Point2D b, Point2D c, Point2D d) {
+        return cross(a,b,c)*cross(a,b,d)<0 && cross(c,d,a)*cross(c,d,b)<0;
+    }
+
+    /** Improve the requested field's topology only during a real geometry edit.
+     * Metadata changes and snapshot reconstruction retain the installed patches. */
+    private static void legalizeRequestedTopology(
+            List<Triangle> triangles, List<Point2D> points) {
+        legalizeRequestedTopology(triangles, points, Set.of());
+    }
+
+    private static void legalizeRequestedTopology(
+            List<Triangle> triangles, List<Point2D> points, Set<Long> protectedEdges) {
+        legalizeRequestedTopology(triangles, points, protectedEdges, null);
+    }
+
+    private static void legalizeRequestedTopology(
+            List<Triangle> triangles, List<Point2D> points, Set<Long> protectedEdges,
+            List<Point2D> source) {
+        for (int pass = 0; pass < 256; pass++) {
+            final Map<Long, List<Integer>> incident = new TreeMap<>();
+            for (int i = 0; i < triangles.size(); i++) {
+                final var t = triangles.get(i);
+                for (var e :
+                        List.of(
+                                new Edge(t.a(), t.b()),
+                                new Edge(t.b(), t.c()),
+                                new Edge(t.c(), t.a())))
+                    incident.computeIfAbsent(edgeKey(e.a(), e.b()), ignored -> new ArrayList<>())
+                            .add(i);
+            }
+            final Set<Integer> changed = new HashSet<>();
+            for (var adjacent : incident.values()) {
+                if (adjacent.size() != 2
+                        || changed.contains(adjacent.get(0))
+                        || changed.contains(adjacent.get(1))) continue;
+                final int first = adjacent.get(0), second = adjacent.get(1);
+                final var shared = sharedEdge(triangles.get(first), triangles.get(second));
+                if (protectedEdges.contains(edgeKey(shared.a(), shared.b()))) continue;
+                final int a = oppositeVertex(triangles.get(first), shared),
+                        b = oppositeVertex(triangles.get(second), shared);
+                if (source != null
+                        && (!strictlyCrosses(source.get(shared.a()), source.get(shared.b()),
+                                source.get(a), source.get(b))
+                            || Math.abs(cross(source.get(a), source.get(b), source.get(shared.a())))
+                                <= MESH_MIN_TRIANGLE_AREA
+                            || Math.abs(cross(source.get(a), source.get(b), source.get(shared.b())))
+                                <= MESH_MIN_TRIANGLE_AREA)) continue;
+                final var u = points.get(shared.a());
+                final var v = points.get(shared.b());
+                final var pa = points.get(a);
+                final var pb = points.get(b);
+                if (cross(u, v, pa) * cross(u, v, pb) >= -MESH_MIN_TRIANGLE_AREA
+                        || cross(pa, pb, u) * cross(pa, pb, v) >= -MESH_MIN_TRIANGLE_AREA
+                        || !insideCircumcircle(u, v, pa, pb)) continue;
+                final var orientation = source == null ? points : source;
+                triangles.set(first, orientedByGeometry(a, b, shared.a(), orientation));
+                triangles.set(second, orientedByGeometry(b, a, shared.b(), orientation));
+                changed.add(first);
+                changed.add(second);
+            }
+            if (changed.isEmpty()) return;
+        }
+        throw new IllegalArgumentException("The requested mesh could not be conditioned safely");
+    }
+
+    /** Both fields are affine between mesh crossings, so these samples bound the whole arc. */
+    private static void auditRetainedEdges(
+            MeshSide baseline, MeshSide candidate, List<Edge> retained) {
+        final List<SegmentBounds> candidateSegments = candidate.sourceEdgeBounds();
+        for (var edge : retained) {
+            final var a = baseline.vertices.get(edge.a());
+            final var b = baseline.vertices.get(edge.b());
+            final SegmentBounds retainedSegment = SegmentBounds.of(a, b);
+            final List<Double> fractions = new ArrayList<>(List.of(0.0, 1.0));
+            for (final SegmentBounds crossing : candidateSegments) {
+                if (!retainedSegment.mayIntersect(crossing)) continue;
+                addSegmentIntersection(
+                        fractions,
+                        a,
+                        b,
+                        crossing.start(),
+                        crossing.end());
+            }
+            fractions.sort(Double::compareTo);
+            for (double fraction : uniqueParameters(fractions)) {
+                final var point = interpolate(a, b, fraction);
+                if (distance(baseline.apply(point), candidate.apply(point)) > 1e-6)
+                    throw new IllegalArgumentException(
+                            "The Interior request would change an accepted Border arc");
+            }
+        }
+    }
+
+    /** A contour corner can straighten only if chords between its anchors can bend. */
+    private static void refineConstrainedChords(
+            List<Point2D> vertices,
+            List<Triangle> triangles,
+            Map<Integer, Point2D> targets) {
+        refineConstrainedChords(vertices, triangles, targets, Set.of(), true, true);
+    }
+
+    private static void refineConstrainedChords(
+            List<Point2D> vertices, List<Triangle> triangles, Map<Integer, Point2D> targets,
+            Set<Long> protectedEdges, boolean improveQuality, boolean legalize) {
+        for (int pass = 0; pass < 8; pass++) {
+            final Map<Long, Point2D> splits = new TreeMap<>();
+            if (legalize) legalizeRequestedTopology(triangles, vertices, protectedEdges);
+            for (var t : triangles) {
+                final int fixedCount =
+                        (targets.containsKey(t.a()) ? 1 : 0)
+                                + (targets.containsKey(t.b()) ? 1 : 0)
+                                + (targets.containsKey(t.c()) ? 1 : 0);
+                if (fixedCount < 3) {
+                    if (!improveQuality) continue;
+                    // Supply nearby support for a thin fan, including fans
+                    // with only one constrained vertex. A longest-edge midpoint
+                    // alone leaves the narrow end poorly supported.
+                    final int[] ids = {t.a(), t.b(), t.c()};
+                    int shortestEdge = 0;
+                    double shortest = Double.POSITIVE_INFINITY, longest = 0;
+                    for (int k = 0; k < 3; k++) {
+                        final double length = distance(
+                                vertices.get(ids[k]), vertices.get(ids[(k + 1) % 3]));
+                        if (length < shortest) {
+                            shortest = length;
+                            shortestEdge = k;
+                        }
+                        longest = Math.max(longest, length);
+                    }
+                    final double doubleArea = Math.abs(cross(
+                            vertices.get(t.a()), vertices.get(t.b()), vertices.get(t.c())));
+                    if (longest > 4 && longest * longest > 8 * doubleArea) {
+                        final var u = vertices.get(ids[shortestEdge]);
+                        final var v = vertices.get(ids[(shortestEdge + 1) % 3]);
+                        final var opposite = vertices.get(ids[(shortestEdge + 2) % 3]);
+                        final var mid = new Point2D((u.x() + v.x()) / 2, (u.y() + v.y()) / 2);
+                        final double fraction = Math.min(.5, .7 * shortest / distance(mid, opposite));
+                        // Required three-anchor chord splits sort before optional
+                        // quality points when the bounded mesh budget is nearly full.
+                        splits.put(Long.MAX_VALUE / 2 + splits.size(), new Point2D(
+                                mid.x() + fraction * (opposite.x() - mid.x()),
+                                mid.y() + fraction * (opposite.y() - mid.y())));
+                    }
+                    continue;
+                }
+                final var a = vertices.get(t.a());
+                final var b = vertices.get(t.b());
+                final var c = vertices.get(t.c());
+                final var ta = targets.get(t.a());
+                final var tb = targets.get(t.b());
+                final var tc = targets.get(t.c());
+                final double d = cross(a, b, c),
+                        i00 = (c.y() - a.y()) / d,
+                        i01 = -(c.x() - a.x()) / d,
+                        i10 = -(b.y() - a.y()) / d,
+                        i11 = (b.x() - a.x()) / d;
+                final var j =
+                        new Jacobian2D(
+                                (tb.x() - ta.x()) * i00 + (tc.x() - ta.x()) * i10,
+                                (tb.x() - ta.x()) * i01 + (tc.x() - ta.x()) * i11,
+                                (tb.y() - ta.y()) * i00 + (tc.y() - ta.y()) * i10,
+                                (tb.y() - ta.y()) * i01 + (tc.y() - ta.y()) * i11);
+                final var singular = singularValues(j);
+                if (cross(ta, tb, tc) / d >= .2
+                        && singular.minimum >= .3
+                        && singular.maximum <= 3
+                        && singular.anisotropy <= 3) continue;
+                for (var edge :
+                        List.of(
+                                new Edge(t.a(), t.b()),
+                                new Edge(t.b(), t.c()),
+                                new Edge(t.c(), t.a()))) {
+                    if (protectedEdges.contains(edgeKey(edge.a(), edge.b()))) continue;
+                    final var u = vertices.get(edge.a());
+                    final var v = vertices.get(edge.b());
+                    splits.put(
+                            edgeKey(edge.a(), edge.b()),
+                            new Point2D((u.x() + v.x()) / 2, (u.y() + v.y()) / 2));
+                }
+            }
+            if (splits.isEmpty()) break;
+            for (var split : splits.entrySet()) {
+                final var point = split.getValue();
+                // Reserve mesh capacity for whole-contour audit refinement and
+                // the exact retained Border chain installed after acceptance.
+                if (split.getKey() >= Long.MAX_VALUE / 2
+                        && triangles.size() + 2 > MAXIMUM_QUALITY_TRIANGLES) continue;
+                if (MeshSide.findExactVertex(vertices, point) < 0) {
+                    if (triangles.size() + 2 > MAXIMUM_MESH_TRIANGLES) {
+                        return;
+                    }
+                    vertices.add(point);
+                    insertInteriorVertex(triangles, vertices, vertices.size() - 1);
+                    if (triangles.size() > MAXIMUM_MESH_TRIANGLES)
+                        throw new IllegalArgumentException(
+                                "The requested contour exceeds the mesh detail limit");
+                }
+            }
+        }
+    }
+
+    /** Alternating local feasibility projections. Hard vertices are never moved.
+     * This is a candidate recovery only: the independent complete audit decides acceptance. */
+    private static void checkCancellation(final java.util.function.BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException("Boundary fitting cancelled");
+    }
+
+    private static void relaxFreeVertices(
+            List<Point2D> source,
+            List<Triangle> triangles,
+            List<Point2D> installed,
+            double[][] residual,
+            boolean[] fixed,
+            boolean[] soft,
+            Map<Integer, Point2D> targets,
+            double tolerance,
+            Domain domain,
+            AtlasSide side,
+            BoundaryArcConstraints.TargetProjector targetProjector,
+            boolean allowGlobalProjection,
+            boolean preferInitialQuality,
+            java.util.function.BooleanSupplier cancelled) {
+        final double[] x = new double[source.size()], y = new double[source.size()];
+        for (int i = 0; i < x.length; i++) {
+            x[i] = installed.get(i).x() + residual[0][i];
+            y[i] = installed.get(i).y() + residual[1][i];
+        }
+        // No amount of relaxation can repair a triangle whose three corners
+        // are hard constraints. Let the unchanged complete audit report it.
+        for (var t : triangles) {
+            if (fixed[t.a()] && fixed[t.b()] && fixed[t.c()]
+                    && !soft[t.a()] && !soft[t.b()] && !soft[t.c()]
+                    && (x[t.b()] - x[t.a()]) * (y[t.c()] - y[t.a()])
+                            - (y[t.b()] - y[t.a()]) * (x[t.c()] - x[t.a()]) <= MESH_MIN_TRIANGLE_AREA)
+                return;
+        }
+        // A Border projector may update soft centers only. Preserve all hard
+        // endpoints and support pins independently of its correspondence search.
+        final double[] hardX = x.clone(), hardY = y.clone();
+        final Map<Integer, Point2D> hardTargets = new HashMap<>();
+        targets.forEach((i, target) -> { if (!soft[i]) hardTargets.put(i, target); });
+        final var globalSystem = HarmonicSystem.finiteElement(source, triangles, fixed);
+        // Source triangles stay fixed throughout relaxation. Cache their exact
+        // inverse bases once and reuse the small projection scratch arrays.
+        // Arithmetic, visit order, iteration limits and final audits stay the same.
+        final double[] sourceBases = new double[triangles.size() * 5];
+        for (int triangleIndex = 0; triangleIndex < triangles.size(); triangleIndex++) {
+            final var t = triangles.get(triangleIndex);
+            final Point2D a = source.get(t.a()), b = source.get(t.b()), c = source.get(t.c());
+            final double bx = b.x() - a.x(), by = b.y() - a.y(),
+                    cx = c.x() - a.x(), cy = c.y() - a.y();
+            final double det = bx * cy - cx * by;
+            final int offset = triangleIndex * 5;
+            sourceBases[offset] = det;
+            sourceBases[offset + 1] = cy / det;
+            sourceBases[offset + 2] = -cx / det;
+            sourceBases[offset + 3] = -by / det;
+            sourceBases[offset + 4] = bx / det;
+        }
+        // A passing triangle keeps the same Jacobian until one of its corners moves.
+        // Visit pending triangles in the original order, including later neighbours
+        // in this sweep and earlier neighbours in the next one.
+        final int[][] incidentTriangles = incidentTriangles(source.size(), triangles);
+        final BitSet pending = new BitSet(triangles.size());
+        pending.set(0, triangles.size());
+        final double[] beforeProjectionX = tolerance > 0 ? new double[x.length] : null;
+        final double[] beforeProjectionY = tolerance > 0 ? new double[y.length] : null;
+        final int[] ids = new int[3];
+        final double[] gx = new double[3], gy = new double[3];
+        for (int iteration = 0; iteration < 12000; iteration++) {
+            if (iteration % 10 == 0) checkCancellation(cancelled);
+            if (iteration == 800 && preferInitialQuality) pending.set(0, triangles.size());
+            if (iteration % 10 == 0 && tolerance > 0) {
+                // Projectors receive the whole coordinate field. Check every vertex after restoring hard pins.
+                System.arraycopy(x, 0, beforeProjectionX, 0, x.length);
+                System.arraycopy(y, 0, beforeProjectionY, 0, y.length);
+                targetProjector.project(side, source, x, y, soft, targets, tolerance);
+                targets.putAll(hardTargets);
+                for (int i = 0; i < x.length; i++) {
+                    if (fixed[i] && !soft[i]) {
+                        x[i] = hardX[i];
+                        y[i] = hardY[i];
+                    }
+                    markMovedVertex(incidentTriangles[i], pending, beforeProjectionX[i], beforeProjectionY[i], x[i], y[i]);
+                }
+            }
+            int violations = 0;
+            for (int index = pending.nextSetBit(0); index >= 0; index = pending.nextSetBit(index + 1)) {
+                final Triangle t = triangles.get(index);
+                int sourceBasisOffset = index * 5;
+                final double det = sourceBases[sourceBasisOffset++];
+                final double i00 = sourceBases[sourceBasisOffset++],
+                        i01 = sourceBases[sourceBasisOffset++],
+                        i10 = sourceBases[sourceBasisOffset++],
+                        i11 = sourceBases[sourceBasisOffset++];
+                final double j00 = (x[t.b()] - x[t.a()]) * i00 + (x[t.c()] - x[t.a()]) * i10;
+                final double j01 = (x[t.b()] - x[t.a()]) * i01 + (x[t.c()] - x[t.a()]) * i11;
+                final double j10 = (y[t.b()] - y[t.a()]) * i00 + (y[t.c()] - y[t.a()]) * i10;
+                final double j11 = (y[t.b()] - y[t.a()]) * i01 + (y[t.c()] - y[t.a()]) * i11;
+                // Prefer a gently deformed initial mesh for ordinary moves. These are
+                // temporary quality preferences: after the warmup only positive area
+                // is projected, and neither phase changes any hard endpoint.
+                final boolean qualityWarmup = iteration < 800 && preferInitialQuality;
+                if (!qualityWarmup) {
+                    final double trace = j00 * j00 + j01 * j01 + j10 * j10 + j11 * j11;
+                    // The largest singular value is at most sqrt(trace). Below
+                    // 1e4, the rounding-dependent determinant floor is below
+                    // 0.02, and a determinant of at least 0.02 also guarantees
+                    // a positive smallest singular value. This is the same
+                    // feasibility decision without allocating or computing the
+                    // singular values. Nonfinite/extreme cases fall through to
+                    // the original calculation; the complete audit still runs.
+                    if (trace < 1e8 && j00 * j11 - j01 * j10 >= Math.max(.02,
+                            32 * MESH_MIN_TRIANGLE_AREA / Math.abs(det))) {
+                        pending.clear(index);
+                        continue;
+                    }
+                }
+                final var values = singularValues(new Jacobian2D(j00, j01, j10, j11),
+                        ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING);
+                final double determinantFloor = numericalDeterminantFloor(det, values.maximum);
+                if (qualityWarmup
+                        ? j00 * j11 - j01 * j10 >= .20001 && values.minimum >= .30001
+                            && values.maximum <= 2.99999 && values.anisotropy <= 2.99999
+                        : j00 * j11 - j01 * j10 >= determinantFloor && values.minimum > 0) {
+                    pending.clear(index);
+                    continue;
+                }
+                violations++;
+                ids[0] = t.a(); ids[1] = t.b(); ids[2] = t.c();
+                final double step;
+                if (qualityWarmup) {
+                    final double angle =
+                            .5
+                                    * Math.atan2(
+                                            2 * (j00 * j01 + j10 * j11),
+                                            j00 * j00 + j10 * j10 - j01 * j01 - j11 * j11);
+                    final double vx = Math.cos(angle), vy = Math.sin(angle);
+                    final double ux0 = j00 * vx + j01 * vy,
+                            uy0 = j10 * vx + j11 * vy,
+                            length = Math.hypot(ux0, uy0);
+                    if (length < 1e-12) continue;
+                    final double ux = ux0 / length, uy = uy0 / length;
+                    final var projected = ConstrainedSingularValues.nearest(
+                            length, (j00 * j11 - j01 * j10) / length, .2001, .3001, 2.99, 2.99);
+                    final double s1 = projected.major(), s2 = projected.minor();
+                    final double e00 = j00 - (ux * s1 * vx + uy * s2 * vy),
+                            e01 = j01 - (ux * s1 * vy - uy * s2 * vx);
+                    final double e10 = j10 - (uy * s1 * vx - ux * s2 * vy),
+                            e11 = j11 - (uy * s1 * vy + ux * s2 * vx);
+                    final double gbx = e00 * i00 + e01 * i01, gby = e10 * i00 + e11 * i01;
+                    final double gcx = e00 * i10 + e01 * i11, gcy = e10 * i10 + e11 * i11;
+                    gx[0] = -gbx - gcx; gx[1] = gbx; gx[2] = gcx;
+                    gy[0] = -gby - gcy; gy[1] = gby; gy[2] = gcy;
+                    double norm = 0;
+                    for (int k = 0; k < 3; k++)
+                        if (!fixed[ids[k]] || soft[ids[k]]) norm += gx[k] * gx[k] + gy[k] * gy[k];
+                    if (norm < 1e-24) continue;
+                    step = (.5 / (1 + iteration / 4000.0)) * (e00 * e00 + e01 * e01 + e10 * e10 + e11 * e11) / norm;
+                } else {
+                    // Project signed area directly. Its gradient is linear in each vertex,
+                    // so a triangle with one free vertex has an exact linear area correction.
+                    // A spectral projection can stall near zero area in a thin constrained fan.
+                    gx[0] = y[t.b()] - y[t.c()];
+                    gx[1] = y[t.c()] - y[t.a()];
+                    gx[2] = y[t.a()] - y[t.b()];
+                    gy[0] = x[t.c()] - x[t.b()];
+                    gy[1] = x[t.a()] - x[t.c()];
+                    gy[2] = x[t.b()] - x[t.a()];
+                    double norm = 0;
+                    for (int k = 0; k < 3; k++)
+                        if (!fixed[ids[k]] || soft[ids[k]]) norm += gx[k] * gx[k] + gy[k] * gy[k];
+                    if (norm < 1e-24) continue;
+                    final double signedArea = (x[t.b()] - x[t.a()]) * (y[t.c()] - y[t.a()])
+                            - (y[t.b()] - y[t.a()]) * (x[t.c()] - x[t.a()]);
+                    step = -.8 * (determinantFloor * det - signedArea) / norm;
+                }
+                for (int k = 0; k < 3; k++)
+                    if (!fixed[ids[k]] || soft[ids[k]]) {
+                        final int i = ids[k];
+                        final double previousX = x[i], previousY = y[i];
+                        x[i] -= step * gx[k];
+                        y[i] -= step * gy[k];
+                        if (soft[i]) {
+                            final var target = targets.get(i);
+                            final double lengthFromTarget =
+                                    Math.hypot(x[i] - target.x(), y[i] - target.y());
+                            if (lengthFromTarget > tolerance) {
+                                x[i] =
+                                        target.x()
+                                                + (x[i] - target.x())
+                                                        * tolerance
+                                                        / lengthFromTarget;
+                                y[i] =
+                                        target.y()
+                                                + (y[i] - target.y())
+                                                        * tolerance
+                                                        / lengthFromTarget;
+                            }
+                        }
+                        if (!containsDuringRelaxation(domain.polygon, new Point2D(x[i], y[i]))) {
+                            final Point2D original = source.get(i);
+                            double lower = 0, upper = 1;
+                            for (int bisect = 0; bisect < 24; bisect++) {
+                                double f = (lower + upper) / 2;
+                                if (containsDuringRelaxation(
+                                        domain.polygon,
+                                        new Point2D(
+                                                original.x() + (x[i] - original.x()) * f,
+                                                original.y() + (y[i] - original.y()) * f)))
+                                    lower = f;
+                                else upper = f;
+                            }
+                            x[i] = original.x() + (x[i] - original.x()) * lower;
+                            y[i] = original.y() + (y[i] - original.y()) * lower;
+                        }
+                        markMovedVertex(incidentTriangles[i], pending, previousX, previousY, x[i], y[i]);
+                    }
+            }
+            if (violations == 0) break;
+            if (allowGlobalProjection && preferInitialQuality && iteration < 800 && iteration % 80 == 79) {
+                projectGlobalGradients(source, triangles, x, y, globalSystem);
+                pending.set(0, triangles.size());
+            }
+            if (iteration % 250 == 249)
+                ManualWarpProgress.report(18 + (iteration + 1) * 58 / 12000,
+                        "Checking positive-area mesh constraints (" + (iteration + 1)
+                                + " of 12000 relaxation iterations maximum)");
+        }
+        for (int i = 0; i < x.length; i++)
+            if (!fixed[i] || soft[i]) {
+                residual[0][i] = x[i] - installed.get(i).x();
+                residual[1][i] = y[i] - installed.get(i).y();
+            }
+    }
+
+    private static void markMovedVertex(int[] incident, BitSet pending,
+            double previousX, double previousY, double x, double y) {
+        if (Double.doubleToRawLongBits(previousX) == Double.doubleToRawLongBits(x)
+                && Double.doubleToRawLongBits(previousY) == Double.doubleToRawLongBits(y)) return;
+        for (int neighbour : incident) pending.set(neighbour);
+    }
+
+    private static int[][] incidentTriangles(int vertexCount, List<Triangle> triangles) {
+        final int[] counts = new int[vertexCount];
+        for (Triangle triangle : triangles) {
+            counts[triangle.a()]++;
+            counts[triangle.b()]++;
+            counts[triangle.c()]++;
+        }
+        final int[][] incident = new int[vertexCount][];
+        for (int vertex = 0; vertex < vertexCount; vertex++) {
+            incident[vertex] = new int[counts[vertex]];
+        }
+        Arrays.fill(counts, 0);
+        for (int index = 0; index < triangles.size(); index++) {
+            final Triangle triangle = triangles.get(index);
+            incident[triangle.a()][counts[triangle.a()]++] = index;
+            incident[triangle.b()][counts[triangle.b()]++] = index;
+            incident[triangle.c()][counts[triangle.c()]++] = index;
+        }
+        return incident;
+    }
+
+    // A small positive target keeps feasibility relaxation away from a numerically collapsed
+    // triangle. This is an optimization bias, not an acceptance threshold: the final audit
+    // accepts every finite positive-area triangle with an accurate inverse.
+    private static double numericalDeterminantFloor(double sourceDoubleArea, double major) {
+        return Math.max(.02, Math.max(32 * MESH_MIN_TRIANGLE_AREA / Math.abs(sourceDoubleArea),
+                32 * Math.ulp(Math.max(1.0, major)) * Math.max(1.0, major)));
+    }
+
+    private static ConstrainedSingularValues.Pair positiveAreaProjection(
+            double major, double signedMinor, double determinantFloor) {
+        final double positiveMajor = Math.max(major, Math.sqrt(determinantFloor));
+        return new ConstrainedSingularValues.Pair(positiveMajor,
+                Math.max(signedMinor, determinantFloor / positiveMajor));
+    }
+
+    /** Reconcile triangle projections over all free vertices at once. */
+    private static void projectGlobalGradients(
+            List<Point2D> source,
+            List<Triangle> triangles,
+            double[] x,
+            double[] y,
+            HarmonicSystem system) {
+        final int[] free = system.freeIndex;
+        final var adjacency = system.adjacency;
+        final double[] rhsX = new double[system.diagonal.length],
+                rhsY = new double[system.diagonal.length];
+        if (rhsX.length == 0) return;
+        for (var t : triangles) {
+            final int[] ids = {t.a(), t.b(), t.c()};
+            final var a = source.get(t.a());
+            final var b = source.get(t.b());
+            final var c = source.get(t.c());
+            final double det = cross(a, b, c), area = Math.abs(det) / 2;
+            final double[] gx = {
+                (b.y() - c.y()) / det, (c.y() - a.y()) / det, (a.y() - b.y()) / det
+            };
+            final double[] gy = {
+                (c.x() - b.x()) / det, (a.x() - c.x()) / det, (b.x() - a.x()) / det
+            };
+            double j00 = 0, j01 = 0, j10 = 0, j11 = 0;
+            for (int k = 0; k < 3; k++) {
+                j00 += x[ids[k]] * gx[k];
+                j01 += x[ids[k]] * gy[k];
+                j10 += y[ids[k]] * gx[k];
+                j11 += y[ids[k]] * gy[k];
+            }
+            final var values = singularValues(new Jacobian2D(j00, j01, j10, j11), ManualWarpValidationPolicy.FLEXIBLE_NONFOLDING);
+            final double determinantFloor = numericalDeterminantFloor(det, values.maximum);
+            if (j00 * j11 - j01 * j10 < determinantFloor || !(values.minimum > 0)) {
+                final double angle =
+                        .5
+                                * Math.atan2(
+                                        2 * (j00 * j01 + j10 * j11),
+                                        j00 * j00 + j10 * j10 - j01 * j01 - j11 * j11);
+                final double vx = Math.cos(angle),
+                        vy = Math.sin(angle),
+                        ux0 = j00 * vx + j01 * vy,
+                        uy0 = j10 * vx + j11 * vy,
+                        length = Math.hypot(ux0, uy0);
+                if (length > 1e-12) {
+                    final double ux = ux0 / length, uy = uy0 / length;
+                    final var projected = positiveAreaProjection(
+                            length, (j00 * j11 - j01 * j10) / length, determinantFloor);
+                    final double s1 = projected.major(), s2 = projected.minor();
+                    j00 = ux * s1 * vx + uy * s2 * vy;
+                    j01 = ux * s1 * vy - uy * s2 * vx;
+                    j10 = uy * s1 * vx - ux * s2 * vy;
+                    j11 = uy * s1 * vy + ux * s2 * vx;
+                }
+            }
+            for (int k = 0; k < 3; k++)
+                if (free[ids[k]] >= 0) {
+                    rhsX[free[ids[k]]] += area * (j00 * gx[k] + j01 * gy[k]);
+                    rhsY[free[ids[k]]] += area * (j10 * gx[k] + j11 * gy[k]);
+                }
+        }
+        for (int i = 0; i < free.length; i++)
+            if (free[i] >= 0)
+                for (var n : adjacency.get(i))
+                    if (free[n.vertex()] < 0) {
+                        rhsX[free[i]] += n.weight() * x[n.vertex()];
+                        rhsY[free[i]] += n.weight() * y[n.vertex()];
+                    }
+        final double[] resultX = conjugateGradient(free, adjacency, system.diagonal, rhsX);
+        final double[] resultY = conjugateGradient(free, adjacency, system.diagonal, rhsY);
+        for (int i = 0; i < free.length; i++)
+            if (free[i] >= 0) {
+                x[i] = resultX[free[i]];
+                y[i] = resultY[free[i]];
+            }
+    }
+
+    private static void putConstraint(Map<Integer, Point2D> targets, int vertex, Point2D target) {
+        if (vertex < 0) throw new IllegalArgumentException("A constraint is outside the mesh");
+        Point2D existing = targets.putIfAbsent(vertex, target);
+        if (existing != null && distance(existing, target) > 1e-6)
+            throw new IllegalArgumentException(
+                    "Two constraints request different positions at the same point");
     }
 
     /**
@@ -511,7 +2619,7 @@ public final class ManualHemisphereWarp2D {
     }
 
     public String algorithmRevision() {
-        return ALGORITHM_REVISION;
+        return diagnostics.algorithmRevision();
     }
 
     public AtlasOrientation orientation() {
@@ -613,6 +2721,36 @@ public final class ManualHemisphereWarp2D {
                     "The path requires at least " + minimum + " points");
         }
         return meshState.mapPath(atlasSide, checked, closed);
+    }
+
+    /** Source vertices at every affine-patch crossing, without joining separate paths. */
+    public List<Point2D> sourcePathAtMeshCrossings(
+            final AtlasSide side, final List<Point2D> path, final boolean closed) {
+        Objects.requireNonNull(side, "side");
+        final List<Point2D> checked = List.copyOf(path);
+        if (checked.size() < (closed ? 3 : 2))
+            throw new IllegalArgumentException("Exterior path is too short");
+        final MeshSide mesh = meshState.meshes.get(side);
+        if (mesh == null) return checked;
+        final List<SegmentBounds> meshSegments = mesh.sourceEdgeBounds();
+        final List<Point2D> result = new ArrayList<>();
+        for (int segment = 0; segment < (closed ? checked.size() : checked.size() - 1); segment++) {
+            final Point2D start = checked.get(segment);
+            final Point2D end = checked.get((segment + 1) % checked.size());
+            final SegmentBounds pathSegment = SegmentBounds.of(start, end);
+            final List<Double> fractions = new ArrayList<>(List.of(0.0, 1.0));
+            for (final SegmentBounds edge : meshSegments) {
+                if (!pathSegment.mayIntersect(edge)) continue;
+                addSegmentIntersection(fractions, start, end,
+                        edge.start(), edge.end());
+            }
+            fractions.sort(Double::compareTo);
+            for (double fraction : uniqueParameters(fractions))
+                MeshState.addDistinct(result, interpolate(start, end, fraction));
+        }
+        if (closed && distance(result.get(0), result.get(result.size() - 1)) <= MESH_EPSILON)
+            result.remove(result.size() - 1);
+        return List.copyOf(result);
     }
 
     public ImageSide imageSide(final AtlasSide atlasSide) {
@@ -737,6 +2875,27 @@ public final class ManualHemisphereWarp2D {
             }
         }
         return true;
+    }
+
+    /** Geometry required by a fresh fit; installed meshes keep their original cage. */
+    private static List<Point2D> domainExtentPoints(
+            final List<ManualWarpControl> controls,
+            final List<ManualWarpConstraints.BoundaryAnchor> anchors,
+            final AtlasSide side) {
+        final List<Point2D> points = new ArrayList<>(2 * controls.size() + 2 * anchors.size());
+        for (final ManualWarpControl control : controls) {
+            if (control.atlasSide() == side) {
+                points.add(control.sourcePoint());
+                points.add(control.targetPoint());
+            }
+        }
+        for (final ManualWarpConstraints.BoundaryAnchor anchor : anchors) {
+            if (anchor.side() == side) {
+                points.add(anchor.source());
+                points.add(anchor.target());
+            }
+        }
+        return List.copyOf(points);
     }
 
     private static synchronized MeshTopology cachedTopology(
@@ -1009,11 +3168,12 @@ public final class ManualHemisphereWarp2D {
                     maximumSingularValue, maximumAnisotropy,
                     maximumDisplacement, maximumInverseRoundTripError)
                     || seamWidth <= 0
-                    || minimumJacobianDeterminant
-                    < MINIMUM_JACOBIAN_DETERMINANT
-                    || minimumSingularValue < MINIMUM_SINGULAR_VALUE
-                    || maximumSingularValue > MAXIMUM_SINGULAR_VALUE
-                    || maximumAnisotropy > MAXIMUM_ANISOTROPY
+                    || minimumJacobianDeterminant <= 0 || minimumSingularValue <= 0
+                    || (policyForAlgorithm(algorithmRevision).bounded()
+                        && (minimumJacobianDeterminant < MINIMUM_JACOBIAN_DETERMINANT
+                            || minimumSingularValue < MINIMUM_SINGULAR_VALUE
+                            || maximumSingularValue > MAXIMUM_SINGULAR_VALUE
+                            || maximumAnisotropy > MAXIMUM_ANISOTROPY))
                     || maximumDisplacement < 0
                     || maximumInverseRoundTripError < 0
                     || meshTriangleCount < 0
@@ -1045,7 +3205,8 @@ public final class ManualHemisphereWarp2D {
                 new Jacobian2D(1, 0, 0, 1);
 
         public Jacobian2D {
-            if (!allFinite(m00, m01, m10, m11)) {
+            if (!Double.isFinite(m00) || !Double.isFinite(m01)
+                    || !Double.isFinite(m10) || !Double.isFinite(m11)) {
                 throw new IllegalArgumentException(
                         "Jacobian entries must be finite");
             }
@@ -1080,6 +3241,15 @@ public final class ManualHemisphereWarp2D {
         final double anisotropy = minimum > 0
                 ? maximum / minimum : Double.POSITIVE_INFINITY;
         return new SingularValues(minimum, maximum, anisotropy);
+    }
+
+    private static SingularValues singularValues(Jacobian2D jacobian, ManualWarpValidationPolicy policy) {
+        final var legacy = singularValues(jacobian);
+        if (policy.bounded()) return legacy;
+        // Product of singular values equals abs(det); avoids cancellation under strong compression.
+        final double minimum = legacy.maximum > 0 ? Math.abs(jacobian.determinant()) / legacy.maximum : 0;
+        return new SingularValues(minimum, legacy.maximum,
+                minimum > 0 ? legacy.maximum / minimum : Double.POSITIVE_INFINITY);
     }
 
     /* ---------------------------------------------------------------------
@@ -1338,19 +3508,14 @@ public final class ManualHemisphereWarp2D {
             if (!allFinite(minimumDeterminant, minimumSingular,
                     maximumSingular, maximumAnisotropy, maximumDisplacement,
                     maximumRoundTrip)
-                    || minimumDeterminant < MINIMUM_JACOBIAN_DETERMINANT
-                    || minimumSingular < MINIMUM_SINGULAR_VALUE
-                    || maximumSingular > MAXIMUM_SINGULAR_VALUE
-                    || maximumAnisotropy > MAXIMUM_ANISOTROPY
-                    || maximumDisplacement
-                    > MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * diagonal
+                    || minimumDeterminant <= 0 || minimumSingular <= 0
                     || maximumRoundTrip > ROUND_TRIP_TOLERANCE) {
                 throw new IllegalArgumentException(
                         "Hemisphere mesh Jacobian/singular-value/displacement safety gate failed");
             }
             return new MeshAudit(minimumDeterminant, minimumSingular,
                     maximumSingular, maximumAnisotropy, maximumDisplacement,
-                    maximumRoundTrip);
+                    maximumRoundTrip, Map.of());
         }
 
         private List<Point2D> mapPath(
@@ -1496,6 +3661,232 @@ public final class ManualHemisphereWarp2D {
         private final boolean locallySupported;
         private final double maximumRequestedDisplacement;
         private final double previewDiagonal;
+        private final ManualWarpValidationPolicy validationPolicy;
+        // Immutable mesh: reuse the completed audit when rendering warning text.
+        private volatile MeshAudit verifiedAudit;
+
+        /** Direct restoration path; it deliberately never constructs a solver. */
+        private MeshSide(final SideSnapshot saved,
+                final MidlineSegment midline, final double diagonal) {
+            this(saved, midline, diagonal, null);
+        }
+
+        private MeshSide(
+                final SideSnapshot saved,
+                final MidlineSegment midline,
+                final double diagonal,
+                final ManualWarpConstraints constraints) {
+            this(saved, midline, diagonal, constraints, ManualWarpValidationPolicy.LEGACY_BOUNDED);
+        }
+
+        private MeshSide(final SideSnapshot saved, final MidlineSegment midline, final double diagonal,
+                final ManualWarpConstraints constraints, final ManualWarpValidationPolicy validationPolicy) {
+            this.validationPolicy = Objects.requireNonNull(validationPolicy);
+            this.atlasSide = saved.atlasSide();
+            this.imageSide = saved.imageSide();
+            this.midline = midline;
+            this.polygon = saved.polygon();
+            final List<Segment> segments = new ArrayList<>();
+            for (int index = 0; index < polygon.size(); index++) {
+                segments.add(new Segment(polygon.get(index), polygon.get((index + 1) % polygon.size())));
+            }
+            this.boundarySegments = List.copyOf(segments);
+            this.vertices = saved.vertices().stream().map(VertexSnapshot::source).toList();
+            this.triangles = saved.triangles().stream()
+                    .map(value -> new Triangle(value.a(), value.b(), value.c())).toList();
+            this.edges = uniqueEdges(triangles);
+            this.controls = saved.controls();
+            this.locallySupported = saved.locallySupported();
+            this.fixed = new boolean[vertices.size()];
+            this.displacementX = new double[vertices.size()];
+            this.displacementY = new double[vertices.size()];
+            for (int index = 0; index < vertices.size(); index++) {
+                final VertexSnapshot vertex = saved.vertices().get(index);
+                fixed[index] = vertex.fixed();
+                displacementX[index] = vertex.displacementX();
+                displacementY[index] = vertex.displacementY();
+            }
+            final Map<PointKey, Point2D> targetsBySource = new HashMap<>();
+            final Map<PointKey, Point2D> sourcesByTarget = new HashMap<>();
+            final Set<Integer> controlVertices = new HashSet<>();
+            double requested = 0;
+            for (final ManualWarpControl control : controls) {
+                if (!strictlyInside(polygon, control.sourcePoint())
+                        || !strictlyInside(polygon, control.targetPoint())) {
+                    throw new IllegalArgumentException("Saved controls must remain inside their side domain");
+                }
+                final int vertex = findExactVertex(vertices, control.sourcePoint());
+                if (vertex < 0
+                        || (constraints == null && !fixed[vertex])
+                        || !controlVertices.add(vertex)
+                        || distance(displaced(vertices.get(vertex), vertex), control.targetPoint())
+                                > MESH_CONTAINMENT_EPSILON
+                        || targetsBySource.put(
+                                        PointKey.of(control.sourcePoint()), control.targetPoint())
+                                != null
+                        || sourcesByTarget.put(
+                                        PointKey.of(control.targetPoint()), control.sourcePoint())
+                                != null) {
+                    throw new IllegalArgumentException("Saved controls do not match their solved mesh vertices");
+                }
+                requested = Math.max(requested, distance(control.sourcePoint(), control.targetPoint()));
+            }
+            this.maximumRequestedDisplacement = requested;
+            this.previewDiagonal = diagonal;
+            this.sourceControlTargets = Map.copyOf(targetsBySource);
+            this.targetControlSources = Map.copyOf(sourcesByTarget);
+            final Set<Integer> constrainedVertices = new HashSet<>();
+            if (constraints == null) constrainedVertices.addAll(controlVertices);
+            else {
+                for (var c : controls)
+                    if (constraints.anchoredControlIds().contains(c.id()))
+                        constrainedVertices.add(findExactVertex(vertices, c.sourcePoint()));
+                for (var a : constraints.boundaryAnchors())
+                    if (a.side() == atlasSide)
+                        constrainedVertices.add(findExactVertex(vertices, a.source()));
+            }
+            for (int index = 0; index < vertices.size(); index++) {
+                final boolean boundary = onBoundary(vertices.get(index));
+                final boolean constrained = constrainedVertices.contains(index);
+                if (fixed[index] != (boundary || constrained)
+                        || (boundary && (displacementX[index] != 0 || displacementY[index] != 0))) {
+                    throw new IllegalArgumentException("Saved fixed vertices must preserve the boundary and control constraints");
+                }
+            }
+            if (constraints != null) {
+                for (var anchor : constraints.boundaryAnchors()) {
+                    if (anchor.side() != atlasSide) continue;
+                    int index = findExactVertex(vertices, anchor.source());
+                    if (index < 0 || !fixed[index]
+                            || distance(displaced(vertices.get(index), index), anchor.target())
+                                    > 1e-6)
+                        throw new IllegalArgumentException(
+                                "Saved boundary constraint does not match the mesh");
+                }
+            }
+            auditSourceTopology(controlVertices);
+            this.sourceTriangleIndex = TriangleSpatialIndex.source(vertices, triangles);
+            this.targetTriangleIndex = TriangleSpatialIndex.target(vertices, triangles, displacementX, displacementY);
+        }
+
+        private SideSnapshot snapshot() {
+            final List<VertexSnapshot> savedVertices = new ArrayList<>(vertices.size());
+            for (int index = 0; index < vertices.size(); index++) {
+                savedVertices.add(new VertexSnapshot(vertices.get(index),
+                        displacementX[index], displacementY[index], fixed[index]));
+            }
+            return new SideSnapshot(atlasSide, imageSide, polygon, savedVertices,
+                    triangles.stream().map(value -> new TriangleIndices(value.a(), value.b(), value.c())).toList(),
+                    controls, locallySupported);
+        }
+
+        /** Imported topology has not passed through the normal triangulator. */
+        private void auditSourceTopology(final Set<Integer> controlVertices) {
+            final double area = polygonArea(polygon);
+            if (!Double.isFinite(area) || area <= MESH_MIN_TRIANGLE_AREA) {
+                throw new IllegalArgumentException("Saved side polygon must have finite positive area");
+            }
+            for (int first = 0; first < boundarySegments.size(); first++) {
+                final Segment a = boundarySegments.get(first);
+                if (distance(a.a(), a.b()) <= MESH_MIN_TRIANGLE_AREA) {
+                    throw new IllegalArgumentException("Saved side polygon contains a zero-length edge");
+                }
+                for (int second = first + 1; second < boundarySegments.size(); second++) {
+                    if (second == first + 1 || (first == 0 && second == boundarySegments.size() - 1)) {
+                        continue;
+                    }
+                    final Segment b = boundarySegments.get(second);
+                    if (properSegmentIntersection(a.a(), a.b(), b.a(), b.b())
+                            || distancePointSegment(a.a(), b.a(), b.b()) <= MESH_EPSILON
+                            || distancePointSegment(a.b(), b.a(), b.b()) <= MESH_EPSILON
+                            || distancePointSegment(b.a(), a.a(), a.b()) <= MESH_EPSILON
+                            || distancePointSegment(b.b(), a.a(), a.b()) <= MESH_EPSILON) {
+                        throw new IllegalArgumentException("Saved side polygon must be simple and unpinched");
+                    }
+                }
+            }
+            final Set<Point2D> uniqueVertices = new HashSet<>();
+            for (final Point2D point : vertices) {
+                if (!uniqueVertices.add(point) || !containsInclusive(polygon, point)) {
+                    throw new IllegalArgumentException("Saved source mesh vertices must be distinct and inside the side domain");
+                }
+            }
+            final Set<TriangleIndices> uniqueFaces = new HashSet<>();
+            final Map<Long, Integer> edgeCounts = new HashMap<>();
+            final Map<Long, Integer> edgeDirections = new HashMap<>();
+            final boolean[] used = new boolean[vertices.size()];
+            final List<TargetTriangle> sourceTriangles = new ArrayList<>(triangles.size());
+            double meshArea = 0;
+            for (final Triangle triangle : triangles) {
+                final int[] ordered = {triangle.a(), triangle.b(), triangle.c()};
+                Arrays.sort(ordered);
+                if (!uniqueFaces.add(new TriangleIndices(ordered[0], ordered[1], ordered[2]))) {
+                    throw new IllegalArgumentException("Saved source mesh has duplicate triangles");
+                }
+                final Point2D a = vertices.get(triangle.a());
+                final Point2D b = vertices.get(triangle.b());
+                final Point2D c = vertices.get(triangle.c());
+                final double doubleArea = cross(a, b, c);
+                if (!Double.isFinite(doubleArea) || doubleArea <= MESH_MIN_TRIANGLE_AREA
+                        || !triangleContained(a, b, c)) {
+                    throw new IllegalArgumentException("Saved source triangles must have positive area and remain inside the side domain");
+                }
+                meshArea += 0.5 * doubleArea;
+                sourceTriangles.add(new TargetTriangle(triangle, a, b, c));
+                for (final int vertex : ordered) {
+                    used[vertex] = true;
+                }
+                for (final Edge edge : List.of(new Edge(triangle.a(), triangle.b()),
+                        new Edge(triangle.b(), triangle.c()), new Edge(triangle.c(), triangle.a()))) {
+                    final long key = edgeKey(edge.a(), edge.b());
+                    if (edgeCounts.merge(key, 1, Integer::sum) > 2) {
+                        throw new IllegalArgumentException("Saved source mesh has a non-manifold edge");
+                    }
+                    edgeDirections.merge(key, edge.a() < edge.b() ? 1 : -1, Integer::sum);
+                }
+            }
+            if (Math.abs(meshArea - area) > Math.max(1e-6, area * 1e-8)) {
+                throw new IllegalArgumentException("Saved source mesh does not cover its side polygon");
+            }
+            for (final Edge edge : edges) {
+                final long key = edgeKey(edge.a(), edge.b());
+                if (edgeCounts.get(key) == 2) {
+                    if (edgeDirections.get(key) != 0) {
+                        throw new IllegalArgumentException("Saved adjacent source triangles have inconsistent winding");
+                    }
+                } else if (!onBoundary(vertices.get(edge.a())) || !onBoundary(vertices.get(edge.b()))
+                        || !onBoundary(interpolate(vertices.get(edge.a()), vertices.get(edge.b()), 0.5))) {
+                    throw new IllegalArgumentException("Saved source mesh has an internal gap");
+                }
+            }
+            for (final int control : controlVertices) {
+                if (!used[control]) {
+                    throw new IllegalArgumentException("Saved control is disconnected from the source mesh");
+                }
+            }
+            // Conservative sweep bounds prune disjoint pairs; the same exact
+            // overlap and containment predicates still audit every possible pair.
+            sourceTriangles.sort(java.util.Comparator.comparingDouble(TargetTriangle::minimumX));
+            for (int first = 0; first < sourceTriangles.size(); first++) {
+                final TargetTriangle a = sourceTriangles.get(first);
+                for (int second = first + 1; second < sourceTriangles.size(); second++) {
+                    final TargetTriangle b = sourceTriangles.get(second);
+                    if (b.minimumX() > a.maximumX() + MESH_CONTAINMENT_EPSILON) break;
+                    if (b.minimumY() > a.maximumY() + MESH_CONTAINMENT_EPSILON
+                            || a.minimumY() > b.maximumY() + MESH_CONTAINMENT_EPSILON) continue;
+                    if (!shareEdge(a.source(), b.source()) && (positiveAreaOverlap(a, b)
+                            || strictlyInsideTriangle(b.a(), b.b(), b.c(), triangleCentroid(a))
+                            || strictlyInsideTriangle(a.a(), a.b(), a.c(), triangleCentroid(b)))) {
+                        throw new IllegalArgumentException("Saved source mesh triangles overlap");
+                    }
+                }
+            }
+        }
+
+        private static Point2D triangleCentroid(final TargetTriangle triangle) {
+            return new Point2D((triangle.a().x() + triangle.b().x() + triangle.c().x()) / 3.0,
+                    (triangle.a().y() + triangle.b().y() + triangle.c().y()) / 3.0);
+        }
 
         private MeshSide(
                 final AtlasSide atlasSide,
@@ -1522,6 +3913,7 @@ public final class ManualHemisphereWarp2D {
                 final double diagonal,
                 final boolean locallySupported,
                 final MeshSide boundaryBaseline) {
+            this.validationPolicy = ManualWarpValidationPolicy.LEGACY_BOUNDED;
             this.atlasSide = atlasSide;
             this.imageSide = imageSide;
             this.midline = midline;
@@ -1914,6 +4306,12 @@ public final class ManualHemisphereWarp2D {
                 final Domain domain,
                 final List<ManualWarpControl> controls,
                 final double diagonal) {
+            return buildTopology(domain, controls, diagonal, 0, 0);
+        }
+
+        private static MeshTopology buildTopology(
+                final Domain domain, final List<ManualWarpControl> controls,
+                final double diagonal, final int width, final int height) {
             final VertexStore store = new VertexStore();
             final List<Integer> boundaryIndices = new ArrayList<>();
             for (final Point2D point : domain.polygon) {
@@ -1924,6 +4322,22 @@ public final class ManualHemisphereWarp2D {
             }
             addInteriorGridPoints(store, domain.polygon, domain.segments,
                     diagonal);
+            if (width > 0 && height > 0) {
+                final double padding = Domain.previewPadding(width, height);
+                final boolean expanded = domain.polygon.stream().anyMatch(p ->
+                        p.x() < -padding - MESH_EPSILON
+                        || p.x() > width - 1.0 + padding + MESH_EPSILON
+                        || p.y() < -padding - MESH_EPSILON
+                        || p.y() > height - 1.0 + padding + MESH_EPSILON);
+                if (expanded) {
+                    // An outlying affine placement must not coarsen the visible
+                    // image lattice. This adds at most a preview-sized grid;
+                    // the larger cage keeps its bounded coarse support grid.
+                    addGridInBounds(store, domain.polygon, domain.segments,
+                            0, width - 1.0, 0, height - 1.0,
+                            Math.max(2.0, Math.sqrt((double) width * height / 700)));
+                }
+            }
             final List<Integer> triangulationBoundary =
                     simplifyCollinearBoundary(boundaryIndices, store.points);
             final List<Triangle> triangles = triangulateReduced(
@@ -2028,6 +4442,13 @@ public final class ManualHemisphereWarp2D {
                 final int width,
                 final int height,
                 final double diagonal) {
+            validateControl(control, atlasSide, imageSide, domain, width, height, diagonal,
+                    ManualWarpValidationPolicy.LEGACY_BOUNDED);
+        }
+
+        private static void validateControl(final ManualWarpControl control, final AtlasSide atlasSide,
+                final ImageSide imageSide, final Domain domain, final int width, final int height,
+                final double diagonal, final ManualWarpValidationPolicy policy) {
             if (control.atlasSide() != atlasSide) {
                 throw new IllegalArgumentException(
                         "Control side does not match the fitted mesh side");
@@ -2048,7 +4469,7 @@ public final class ManualHemisphereWarp2D {
             }
             final double displacement = distance(control.sourcePoint(),
                     control.targetPoint());
-            if (displacement > MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * diagonal) {
+            if (policy.bounded() && displacement > MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * diagonal) {
                 throw new ManualWarpException(
                         ManualWarpFailureKind.EXCESSIVE_DISPLACEMENT,
                         "That move is too far from the starting dot. Move it a shorter distance or add a nearby point.",
@@ -2148,11 +4569,17 @@ public final class ManualHemisphereWarp2D {
         }
 
         private MeshAudit audit(final double diagonal) {
+            final MeshAudit cached = verifiedAudit;
+            if (cached != null && diagonal == previewDiagonal) return cached;
             double minimumDeterminant = Double.POSITIVE_INFINITY;
             double minimumSingular = Double.POSITIVE_INFINITY;
             double maximumSingular = 0;
             double maximumAnisotropy = 0;
             double maximumDisplacement = 0;
+            Triangle mostCompressed = null;
+            Triangle leastDirectionalStretch = null;
+            Triangle mostStretched = null;
+            Triangle mostUnequal = null;
             Point2D maximumDisplacementLocation = null;
             for (int index = 0; index < vertices.size(); index++) {
                 final Point2D source = vertices.get(index);
@@ -2195,12 +4622,17 @@ public final class ManualHemisphereWarp2D {
             }
             for (final Triangle triangle : triangles) {
                 final Jacobian2D jacobian = jacobian(triangle);
-                final SingularValues values = singularValues(jacobian);
-                if (!Double.isFinite(jacobian.determinant())
-                        || jacobian.determinant() < MINIMUM_JACOBIAN_DETERMINANT
-                        || values.minimum < MINIMUM_SINGULAR_VALUE
-                        || values.maximum > MAXIMUM_SINGULAR_VALUE
-                        || values.anisotropy > MAXIMUM_ANISOTROPY) {
+                final SingularValues values = singularValues(jacobian, validationPolicy);
+                final double targetDoubleArea = cross(displaced(vertices.get(triangle.a()), triangle.a()),
+                        displaced(vertices.get(triangle.b()), triangle.b()), displaced(vertices.get(triangle.c()), triangle.c()));
+                if (!allFinite(jacobian.determinant(), values.minimum, values.maximum, values.anisotropy)
+                        || jacobian.determinant() <= 0
+                        || (!validationPolicy.bounded() && targetDoubleArea <= MESH_MIN_TRIANGLE_AREA)
+                        || values.minimum <= 0
+                        || (validationPolicy.bounded() && (jacobian.determinant() < MINIMUM_JACOBIAN_DETERMINANT
+                            || values.minimum < MINIMUM_SINGULAR_VALUE
+                            || values.maximum > MAXIMUM_SINGULAR_VALUE
+                            || values.anisotropy > MAXIMUM_ANISOTROPY))) {
                     final Point2D location = new Point2D(
                             (vertices.get(triangle.a()).x()
                                     + vertices.get(triangle.b()).x()
@@ -2217,6 +4649,12 @@ public final class ManualHemisphereWarp2D {
                                 ManualWarpSafetyGate.FINITE_GEOMETRY,
                                 atlasSide, location,
                                 "non-finite triangle Jacobian");
+                    } else if (!validationPolicy.bounded()) {
+                        report = ManualWarpSafetyReport.measured(ManualWarpSafetyGate.DETERMINANT,
+                                jacobian.determinant(), MESH_MIN_TRIANGLE_AREA
+                                        / Math.abs(cross(vertices.get(triangle.a()),
+                                                vertices.get(triangle.b()), vertices.get(triangle.c()))),
+                                atlasSide, location, "folded or numerically degenerate triangle");
                     } else if (jacobian.determinant()
                             < MINIMUM_JACOBIAN_DETERMINANT) {
                         report = ManualWarpSafetyReport.measured(
@@ -2245,10 +4683,12 @@ public final class ManualHemisphereWarp2D {
                                 "maximum allowed anisotropy");
                     }
                     throw new ManualWarpException(
-                            jacobian.determinant() < MINIMUM_JACOBIAN_DETERMINANT
+                            !validationPolicy.bounded() || jacobian.determinant() < MINIMUM_JACOBIAN_DETERMINANT
                                     ? ManualWarpFailureKind.FOLD_RISK
                                     : ManualWarpFailureKind.EXCESSIVE_STRETCH,
-                            "That move would fold or sharply distort the atlas. The dot stayed at its last safe position; try a smaller move or add a nearby point.",
+                            validationPolicy.bounded()
+                                    ? "That move would fold or sharply distort the atlas. The dot stayed at its last safe position; try a smaller move or add a nearby point."
+                                    : "The complete request could not be fitted without a folded or collapsed triangle. The alignment and requested points are unchanged. Check the points near the reported location.",
                             "Hemisphere mesh Jacobian/singular-value safety gate failed: det="
                                     + jacobian.determinant() + ", smin="
                                     + values.minimum + ", smax="
@@ -2281,12 +4721,22 @@ public final class ManualHemisphereWarp2D {
                                                     / 3.0),
                                     "target triangle left the preview-domain cage"));
                 }
-                minimumDeterminant = Math.min(minimumDeterminant,
-                        jacobian.determinant());
-                minimumSingular = Math.min(minimumSingular, values.minimum);
-                maximumSingular = Math.max(maximumSingular, values.maximum);
-                maximumAnisotropy = Math.max(maximumAnisotropy,
-                        values.anisotropy);
+                if (jacobian.determinant() < minimumDeterminant) {
+                    minimumDeterminant = jacobian.determinant();
+                    mostCompressed = triangle;
+                }
+                if (values.minimum < minimumSingular) {
+                    minimumSingular = values.minimum;
+                    leastDirectionalStretch = triangle;
+                }
+                if (values.maximum > maximumSingular) {
+                    maximumSingular = values.maximum;
+                    mostStretched = triangle;
+                }
+                if (values.anisotropy > maximumAnisotropy) {
+                    maximumAnisotropy = values.anisotropy;
+                    mostUnequal = triangle;
+                }
             }
             auditCoverageAndOverlap();
             double maximumRoundTrip = 0;
@@ -2314,8 +4764,8 @@ public final class ManualHemisphereWarp2D {
             if (!allFinite(minimumDeterminant, minimumSingular,
                     maximumSingular, maximumAnisotropy, maximumDisplacement,
                     maximumRoundTrip)
-                    || maximumDisplacement
-                    > MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * diagonal
+                    || (validationPolicy.bounded() && maximumDisplacement
+                        > MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * diagonal)
                     || maximumRoundTrip > ROUND_TRIP_TOLERANCE) {
                 final ManualWarpSafetyReport report;
                 if (!allFinite(minimumDeterminant, minimumSingular,
@@ -2327,7 +4777,7 @@ public final class ManualHemisphereWarp2D {
                                     ? maximumRoundTripLocation
                                     : maximumDisplacementLocation,
                             "non-finite complete-field audit metric");
-                } else if (maximumDisplacement
+                } else if (validationPolicy.bounded() && maximumDisplacement
                         > MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * diagonal) {
                     report = ManualWarpSafetyReport.measured(
                             ManualWarpSafetyGate.DISPLACEMENT,
@@ -2344,14 +4794,37 @@ public final class ManualHemisphereWarp2D {
                 }
                 throw new ManualWarpException(
                         ManualWarpFailureKind.EXCESSIVE_DISPLACEMENT,
-                        "That move is too far from its starting dot. Move it a shorter distance or add a nearby point.",
+                        validationPolicy.bounded()
+                                ? "That move is too far from its starting dot. Move it a shorter distance or add a nearby point."
+                                : "The complete warp could not be mapped back accurately. The alignment and requested points are unchanged. Check closely spaced or conflicting points near the reported location.",
                         "Hemisphere mesh displacement or inverse safety gate failed: maximumDisplacement="
                                 + maximumDisplacement + "; roundTrip="
                                 + maximumRoundTrip, report);
             }
-            return new MeshAudit(minimumDeterminant, minimumSingular,
+            final var locations = new java.util.EnumMap<ManualWarpSafetyGate, Point2D>(ManualWarpSafetyGate.class);
+            if (minimumDeterminant < MINIMUM_JACOBIAN_DETERMINANT)
+                locations.put(ManualWarpSafetyGate.DETERMINANT, mappedCentre(mostCompressed));
+            if (minimumSingular < MINIMUM_SINGULAR_VALUE)
+                locations.put(ManualWarpSafetyGate.MINIMUM_SINGULAR_VALUE, mappedCentre(leastDirectionalStretch));
+            if (maximumSingular > MAXIMUM_SINGULAR_VALUE)
+                locations.put(ManualWarpSafetyGate.MAXIMUM_SINGULAR_VALUE, mappedCentre(mostStretched));
+            if (maximumAnisotropy > MAXIMUM_ANISOTROPY)
+                locations.put(ManualWarpSafetyGate.ANISOTROPY, mappedCentre(mostUnequal));
+            if (maximumDisplacement > MAXIMUM_SAMPLED_DISPLACEMENT_FRACTION * diagonal)
+                locations.put(ManualWarpSafetyGate.DISPLACEMENT, maximumDisplacementLocation);
+            final MeshAudit result = new MeshAudit(minimumDeterminant, minimumSingular,
                     maximumSingular, maximumAnisotropy, maximumDisplacement,
-                    maximumRoundTrip);
+                    maximumRoundTrip, Map.copyOf(locations));
+            if (diagonal == previewDiagonal) verifiedAudit = result;
+            return result;
+        }
+
+        /** Position of the measured triangle in the preview the reviewer actually sees. */
+        private Point2D mappedCentre(Triangle triangle) {
+            final Point2D a = displaced(vertices.get(triangle.a()), triangle.a());
+            final Point2D b = displaced(vertices.get(triangle.b()), triangle.b());
+            final Point2D c = displaced(vertices.get(triangle.c()), triangle.c());
+            return new Point2D((a.x() + b.x() + c.x()) / 3, (a.y() + b.y() + c.y()) / 3);
         }
 
         private boolean triangleContained(
@@ -2417,11 +4890,15 @@ public final class ManualHemisphereWarp2D {
                                 atlasSide, coverageFailureLocation,
                                 "source or target mesh coverage changed"));
             }
+            targetTriangles.sort(java.util.Comparator.comparingDouble(TargetTriangle::minimumX));
             for (int first = 0; first < targetTriangles.size(); first++) {
+                final TargetTriangle a = targetTriangles.get(first);
                 for (int second = first + 1;
                         second < targetTriangles.size(); second++) {
-                    final TargetTriangle a = targetTriangles.get(first);
                     final TargetTriangle b = targetTriangles.get(second);
+                    if (b.minimumX() > a.maximumX() + MESH_CONTAINMENT_EPSILON) break;
+                    if (b.minimumY() > a.maximumY() + MESH_CONTAINMENT_EPSILON
+                            || a.minimumY() > b.maximumY() + MESH_CONTAINMENT_EPSILON) continue;
                     if (shareEdge(a.source(), b.source())) {
                         continue;
                     }
@@ -2612,11 +5089,20 @@ public final class ManualHemisphereWarp2D {
             }
         }
 
+        private List<SegmentBounds> sourceEdgeBounds() {
+            return edges.stream().map(edge -> SegmentBounds.of(vertices.get(edge.a()), vertices.get(edge.b())))
+                    .toList();
+        }
+
         private static int findExactVertex(
                 final List<Point2D> points,
                 final Point2D target) {
             for (int index = 0; index < points.size(); index++) {
-                if (distance(points.get(index), target) <= MESH_EPSILON) {
+                final Point2D point = points.get(index);
+                // The generous axis bound leaves all near-threshold cases to the exact distance test.
+                if (Math.abs(point.x() - target.x()) > 2 * MESH_EPSILON
+                        || Math.abs(point.y() - target.y()) > 2 * MESH_EPSILON) continue;
+                if (distance(point, target) <= MESH_EPSILON) {
                     return index;
                 }
             }
@@ -2629,19 +5115,44 @@ public final class ManualHemisphereWarp2D {
             List<Segment> segments,
             MidlineSegment midline) {
 
+        private record Padding(double left, double right, double top, double bottom) {
+            private Padding(double x, double y) { this(x, x, y, y); }
+        }
+
         private static Domain preview(
                 final int width,
                 final int height,
                 final MidlineSegment midline,
                 final ImageSide imageSide) {
-            final double direction = imageSide == ImageSide.IMAGE_LEFT ? 1 : -1;
             final double padding = previewPadding(width, height);
+            return previewWithPadding(width, height, midline, imageSide,
+                    new Padding(padding, padding));
+        }
+
+        /** Fresh flexible fits expand only enough to contain all requested geometry. */
+        private static Domain previewFlexible(
+                final int width,
+                final int height,
+                final MidlineSegment midline,
+                final ImageSide imageSide,
+                final List<Point2D> extentPoints) {
+            return previewWithPadding(width, height, midline, imageSide,
+                    paddingFor(width, height, extentPoints));
+        }
+
+        private static Domain previewWithPadding(
+                final int width,
+                final int height,
+                final MidlineSegment midline,
+                final ImageSide imageSide,
+                final Padding padding) {
+            final double direction = imageSide == ImageSide.IMAGE_LEFT ? 1 : -1;
             final List<Point2D> corners = List.of(
-                    new Point2D(-padding, -padding),
-                    new Point2D(width - 1.0 + padding, -padding),
-                    new Point2D(width - 1.0 + padding,
-                            height - 1.0 + padding),
-                    new Point2D(-padding, height - 1.0 + padding));
+                    new Point2D(-padding.left(), -padding.top()),
+                    new Point2D(width - 1.0 + padding.right(), -padding.top()),
+                    new Point2D(width - 1.0 + padding.right(),
+                            height - 1.0 + padding.bottom()),
+                    new Point2D(-padding.left(), height - 1.0 + padding.bottom()));
             final List<Point2D> polygon = clipToMidlineHalfPlane(
                     corners, midline, direction);
             if (polygon.size() < 3) {
@@ -2713,12 +5224,30 @@ public final class ManualHemisphereWarp2D {
                 final int height,
                 final MidlineSegment midline) {
             final double padding = previewPadding(width, height);
+            return disjoinedWithPadding(width, height, midline,
+                    new Padding(padding, padding));
+        }
+
+        private static Domain disjoinedFlexible(
+                final int width,
+                final int height,
+                final MidlineSegment midline,
+                final List<Point2D> extentPoints) {
+            return disjoinedWithPadding(width, height, midline,
+                    paddingFor(width, height, extentPoints));
+        }
+
+        private static Domain disjoinedWithPadding(
+                final int width,
+                final int height,
+                final MidlineSegment midline,
+                final Padding padding) {
             final List<Point2D> polygon = List.of(
-                    new Point2D(-padding, -padding),
-                    new Point2D(width - 1.0 + padding, -padding),
-                    new Point2D(width - 1.0 + padding,
-                            height - 1.0 + padding),
-                    new Point2D(-padding, height - 1.0 + padding));
+                    new Point2D(-padding.left(), -padding.top()),
+                    new Point2D(width - 1.0 + padding.right(), -padding.top()),
+                    new Point2D(width - 1.0 + padding.right(),
+                            height - 1.0 + padding.bottom()),
+                    new Point2D(-padding.left(), height - 1.0 + padding.bottom()));
             final List<Segment> segments = new ArrayList<>();
             for (int index = 0; index < polygon.size(); index++) {
                 segments.add(new Segment(polygon.get(index),
@@ -2732,6 +5261,35 @@ public final class ManualHemisphereWarp2D {
                 final int height) {
             return Math.max(8.0, Math.min(32.0,
                     Math.hypot(width, height) * 0.04));
+        }
+
+        private static Padding paddingFor(
+                final int width,
+                final int height,
+                final List<Point2D> extentPoints) {
+            final double base = previewPadding(width, height);
+            double left = base, right = base, top = base, bottom = base;
+            for (final Point2D point : extentPoints) {
+                if (!Double.isFinite(point.x()) || !Double.isFinite(point.y())) {
+                    throw new IllegalArgumentException(
+                            "Fresh flexible-fit geometry must be finite");
+                }
+                // Keep the ordinary cage stable while it already contains the
+                // request. Expand before a point reaches its fixed outer edge.
+                final double margin = Math.min(8.0, base / 2);
+                if (-point.x() >= base - margin) left = Math.max(left, base - point.x());
+                if (point.x() - (width - 1.0) >= base - margin)
+                    right = Math.max(right, base + point.x() - (width - 1.0));
+                if (-point.y() >= base - margin) top = Math.max(top, base - point.y());
+                if (point.y() - (height - 1.0) >= base - margin)
+                    bottom = Math.max(bottom, base + point.y() - (height - 1.0));
+            }
+            if (!allFinite(left, right, top, bottom,
+                    width - 1.0 + right, height - 1.0 + bottom)) {
+                throw new IllegalArgumentException(
+                        "Fresh flexible-fit geometry exceeds the finite preview-domain range");
+            }
+            return new Padding(left, right, top, bottom);
         }
 
         private static Domain exact(
@@ -2916,11 +5474,15 @@ public final class ManualHemisphereWarp2D {
             }
             final int[] nearby = candidates[
                     row(point.y()) * columns + column(point.x())];
-            for (final int index : nearby) {
-                final TriangleGeometry triangle = geometry.get(index);
-                if (containsTriangle(triangle.a(), triangle.b(),
-                        triangle.c(), point)) {
-                    return triangles.get(index);
+            // Prefer a true containing triangle before using the roundoff
+            // fallback. An absolute cross-product tolerance can otherwise pick
+            // a neighboring narrow triangle and extrapolate its affine field.
+            for (int pass = 0; pass < 2; pass++) {
+                for (final int index : nearby) {
+                    final TriangleGeometry triangle = geometry.get(index);
+                    if (containsTriangle(triangle.a(), triangle.b(), triangle.c(), point,
+                            pass == 0 ? 0 : MESH_CONTAINMENT_EPSILON))
+                        return triangles.get(index);
                 }
             }
             return null;
@@ -3010,7 +5572,8 @@ public final class ManualHemisphereWarp2D {
             double maximumSingularValue,
             double maximumAnisotropy,
             double maximumDisplacement,
-            double maximumRoundTripError) {
+            double maximumRoundTripError,
+            Map<ManualWarpSafetyGate, Point2D> warningLocations) {
     }
 
     private static void addInteriorGridPoints(
@@ -3038,6 +5601,13 @@ public final class ManualHemisphereWarp2D {
         // bounding memory and solve time for large reviewed outlines.
         final double spacing = Math.max(2.0,
                 Math.sqrt(Math.max(1.0, area) / 350.0));
+        addGridInBounds(store, polygon, boundarySegments,
+                minimumX, maximumX, minimumY, maximumY, spacing);
+    }
+
+    private static void addGridInBounds(VertexStore store, List<Point2D> polygon,
+            List<Segment> boundarySegments, double minimumX, double maximumX,
+            double minimumY, double maximumY, double spacing) {
         final double startX = minimumX + 0.5 * spacing;
         final double startY = minimumY + 0.5 * spacing;
         for (double y = startY; y < maximumY; y += spacing) {
@@ -3220,10 +5790,12 @@ public final class ManualHemisphereWarp2D {
             }
             return;
         }
+        for (int pass = 0; pass < 2; pass++) {
         for (int index = 0; index < triangles.size(); index++) {
             final Triangle triangle = triangles.get(index);
             if (!containsTriangle(points.get(triangle.a()),
-                    points.get(triangle.b()), points.get(triangle.c()), point)) {
+                    points.get(triangle.b()), points.get(triangle.c()), point,
+                    pass == 0 ? 0 : MESH_CONTAINMENT_EPSILON)) {
                 continue;
             }
             triangles.remove(index);
@@ -3234,6 +5806,7 @@ public final class ManualHemisphereWarp2D {
             addNonDegenerate(triangles, triangle.c(), triangle.a(), inserted,
                     points);
             return;
+        }
         }
         throw new IllegalArgumentException(
                 "Interior mesh point is outside the constrained triangulation");
@@ -3332,7 +5905,7 @@ public final class ManualHemisphereWarp2D {
                         >= -MESH_MIN_TRIANGLE_AREA) {
                     continue;
                 }
-                if (!insideCircumcircle(u, v, a, b)) {
+                if (!insideCircumcircleForReducedDomain(u, v, a, b)) {
                     continue;
                 }
                 if (Math.abs(cross(a, b, u))
@@ -3486,6 +6059,23 @@ public final class ManualHemisphereWarp2D {
             final Point2D b,
             final Point2D c,
             final Point2D point) {
+        return insideCircumcircle(a, b, c, point, false);
+    }
+
+    private static boolean insideCircumcircleForReducedDomain(
+            final Point2D a,
+            final Point2D b,
+            final Point2D c,
+            final Point2D point) {
+        return insideCircumcircle(a, b, c, point, true);
+    }
+
+    private static boolean insideCircumcircle(
+            final Point2D a,
+            final Point2D b,
+            final Point2D c,
+            final Point2D point,
+            final boolean scaleAwareRoundoff) {
         final double orientation = cross(a, b, c);
         if (Math.abs(orientation) <= MESH_MIN_TRIANGLE_AREA) {
             return false;
@@ -3496,13 +6086,36 @@ public final class ManualHemisphereWarp2D {
         final double by = b.y() - point.y();
         final double cx = c.x() - point.x();
         final double cy = c.y() - point.y();
-        final double determinant =
-                (ax * ax + ay * ay) * (bx * cy - by * cx)
-                - (bx * bx + by * by) * (ax * cy - ay * cx)
-                + (cx * cx + cy * cy) * (ax * by - ay * bx);
+        final double aLift = ax * ax + ay * ay;
+        final double bLift = bx * bx + by * by;
+        final double cLift = cx * cx + cy * cy;
+        final double bcDeterminant = bx * cy - by * cx;
+        final double acDeterminant = ax * cy - ay * cx;
+        final double abDeterminant = ax * by - ay * bx;
+        final double aTerm = aLift * bcDeterminant;
+        final double bTerm = bLift * acDeterminant;
+        final double cTerm = cLift * abDeterminant;
+        final double determinant = aTerm - bTerm + cTerm;
+        double tolerance = MESH_CONTAINMENT_EPSILON;
+        if (scaleAwareRoundoff) {
+            // The in-circle determinant has units of distance to the fourth
+            // power. Retain the old absolute floor for small, stable meshes,
+            // while bounding arithmetic error against the absolute products
+            // that formed the determinant at larger coordinate scales.
+            final double permanent = aLift
+                    * (Math.abs(bx * cy) + Math.abs(by * cx))
+                    + bLift * (Math.abs(ax * cy) + Math.abs(ay * cx))
+                    + cLift * (Math.abs(ax * by) + Math.abs(ay * bx));
+            if (!Double.isFinite(determinant)
+                    || !Double.isFinite(permanent)) {
+                return false;
+            }
+            tolerance = Math.max(tolerance,
+                    32.0 * Math.ulp(1.0) * permanent);
+        }
         return orientation > 0
-                ? determinant > MESH_CONTAINMENT_EPSILON
-                : determinant < -MESH_CONTAINMENT_EPSILON;
+                ? determinant > tolerance
+                : determinant < -tolerance;
     }
 
     private static List<Edge> uniqueEdges(final List<Triangle> triangles) {
@@ -3598,8 +6211,12 @@ public final class ManualHemisphereWarp2D {
             return result;
         }
         final int maximumIterations = Math.max(2000, count * 20);
+        final double[] product = new double[count];
         for (int iteration = 0; iteration < maximumIterations; iteration++) {
-            final double[] product = new double[count];
+            // The matrix-vector product starts from zero on every iteration.
+            // Reuse its buffer instead of allocating one array per iteration;
+            // this leaves the solver's arithmetic and convergence checks intact.
+            Arrays.fill(product, 0.0);
             for (int vertex = 0; vertex < freeIndex.length; vertex++) {
                 final int row = freeIndex[vertex];
                 if (row < 0) {
@@ -3670,6 +6287,45 @@ public final class ManualHemisphereWarp2D {
             return diagonal.clone();
         }
 
+        /** Linear finite elements reproduce affine motion even in thin triangles. */
+        private static HarmonicSystem finiteElement(
+                List<Point2D> vertices, List<Triangle> triangles, boolean[] fixed) {
+            final var weights = new TreeMap<Long, Double>();
+            for (var triangle : triangles) {
+                final int[] ids = {triangle.a(), triangle.b(), triangle.c()};
+                for (int k = 0; k < 3; k++) {
+                    final var a = vertices.get(ids[k]);
+                    final var b = vertices.get(ids[(k + 1) % 3]);
+                    final var c = vertices.get(ids[(k + 2) % 3]);
+                    final double area = Math.abs(cross(a, b, c));
+                    final double weight =
+                            ((a.x() - c.x()) * (b.x() - c.x()) + (a.y() - c.y()) * (b.y() - c.y()))
+                                    / (2 * area);
+                    weights.merge(edgeKey(ids[k], ids[(k + 1) % 3]), weight, Double::sum);
+                }
+            }
+            final List<List<Neighbor>> adjacency = new ArrayList<>();
+            for (int i = 0; i < vertices.size(); i++) adjacency.add(new ArrayList<>());
+            for (var entry : weights.entrySet()) {
+                final int a = (int) (entry.getKey() >>> 32), b = (int) (long) entry.getKey();
+                adjacency.get(a).add(new Neighbor(b, entry.getValue()));
+                adjacency.get(b).add(new Neighbor(a, entry.getValue()));
+            }
+            final int[] freeIndex = new int[vertices.size()];
+            Arrays.fill(freeIndex, -1);
+            int count = 0;
+            for (int i = 0; i < vertices.size(); i++) if (!fixed[i]) freeIndex[i] = count++;
+            final double[] diagonal = new double[count];
+            for (int i = 0; i < vertices.size(); i++)
+                if (freeIndex[i] >= 0) {
+                    for (var neighbor : adjacency.get(i))
+                        diagonal[freeIndex[i]] += neighbor.weight();
+                    if (!(diagonal[freeIndex[i]] > 0) || !Double.isFinite(diagonal[freeIndex[i]]))
+                        throw new IllegalArgumentException("Invalid finite-element mesh stiffness");
+                }
+            return new HarmonicSystem(vertices.size(), adjacency, freeIndex, diagonal);
+        }
+
         private static HarmonicSystem create(
                 final List<Point2D> vertices,
                 final List<Edge> edges,
@@ -3736,15 +6392,21 @@ public final class ManualHemisphereWarp2D {
             final Point2D b,
             final Point2D c,
             final Point2D point) {
+        return containsTriangle(a, b, c, point, MESH_CONTAINMENT_EPSILON);
+    }
+
+    private static boolean containsTriangle(
+            final Point2D a, final Point2D b, final Point2D c,
+            final Point2D point, final double tolerance) {
         final double orientation = Math.signum(cross(a, b, c));
         if (orientation == 0) {
             return false;
         }
-        return orientation * cross(a, b, point) >= -MESH_CONTAINMENT_EPSILON
+        return orientation * cross(a, b, point) >= -tolerance
                 && orientation * cross(b, c, point)
-                >= -MESH_CONTAINMENT_EPSILON
+                >= -tolerance
                 && orientation * cross(c, a, point)
-                >= -MESH_CONTAINMENT_EPSILON;
+                >= -tolerance;
     }
 
     private static boolean strictlyInsideTriangle(
@@ -3820,6 +6482,30 @@ public final class ManualHemisphereWarp2D {
         return result;
     }
 
+    /** Same inclusive predicate, avoiding edge distances for well-scaled interior points. */
+    private static boolean containsDuringRelaxation(
+            final List<Point2D> polygon, final Point2D point) {
+        boolean inside = false;
+        // This guards intermediate arithmetic only, never the editable domain.
+        // Extreme coordinates retain the original predicate and failure behavior.
+        boolean safeCoordinates = Math.abs(point.x()) <= 1e100
+                && Math.abs(point.y()) <= 1e100;
+        for (int index = 0, previous = polygon.size() - 1;
+                index < polygon.size(); previous = index++) {
+            final Point2D current = polygon.get(index);
+            final Point2D prior = polygon.get(previous);
+            safeCoordinates &= Math.abs(current.x()) <= 1e100
+                    && Math.abs(current.y()) <= 1e100;
+            if ((current.y() > point.y()) != (prior.y() > point.y())) {
+                final double x = (prior.x() - current.x())
+                        * (point.y() - current.y())
+                        / (prior.y() - current.y()) + current.x();
+                if (point.x() < x) inside = !inside;
+            }
+        }
+        return (safeCoordinates && inside) || containsInclusive(polygon, point);
+    }
+
     private static boolean containsInclusive(
             final List<Point2D> polygon,
             final Point2D point) {
@@ -3876,6 +6562,31 @@ public final class ManualHemisphereWarp2D {
         final double dx = first.x() - second.x();
         final double dy = first.y() - second.y();
         return dx * dx + dy * dy;
+    }
+
+    /** Cached segment endpoints and an epsilon-expanded box for exact crossing scans. */
+    private record SegmentBounds(
+            Point2D start, Point2D end, double minX, double maxX, double minY, double maxY,
+            double coordinateTolerance) {
+        private static SegmentBounds of(final Point2D start, final Point2D end) {
+            final double dx = end.x() - start.x();
+            final double dy = end.y() - start.y();
+            final double length = Math.hypot(dx, dy);
+            final double collinearTolerance = length * length > MESH_MIN_TRIANGLE_AREA
+                    ? MESH_EPSILON / length : 0;
+            return new SegmentBounds(start, end,
+                    Math.min(start.x(), end.x()), Math.max(start.x(), end.x()),
+                    Math.min(start.y(), end.y()), Math.max(start.y(), end.y()),
+                    MESH_EPSILON + MESH_EPSILON * length + collinearTolerance);
+        }
+
+        private boolean mayIntersect(final SegmentBounds other) {
+            final double tolerance = coordinateTolerance + other.coordinateTolerance;
+            return !(maxX < other.minX - tolerance
+                    || minX > other.maxX + tolerance
+                    || maxY < other.minY - tolerance
+                    || minY > other.maxY + tolerance);
+        }
     }
 
     private static List<Double> uniqueParameters(
