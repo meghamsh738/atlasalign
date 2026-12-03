@@ -6,6 +6,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.atlasalign.application.manual.BoundaryWarpCandidate;
 import org.atlasalign.application.manual.BoundaryWarpPreview;
 import org.atlasalign.application.manual.BoundaryWarpRequest;
@@ -22,7 +23,21 @@ public record BoundaryWarpSideState(
         boolean dirty,
         int pendingEditCount,
         Optional<String> calculatedDraftHash,
-        Optional<ManualWarpSafetyReport> safetyReport) {
+        Optional<ManualWarpSafetyReport> safetyReport,
+        Set<String> manuallyEditedTargetIds) {
+
+    public BoundaryWarpSideState(
+            Optional<BoundaryWarpRequest> draft, Optional<BoundaryWarpPreview> preview,
+            Optional<BoundaryWarpCandidate> candidate, boolean dirty, int pendingEditCount,
+            Optional<String> calculatedDraftHash, Optional<ManualWarpSafetyReport> safetyReport) {
+        this(draft, preview, candidate, dirty, pendingEditCount, calculatedDraftHash,
+                safetyReport, Set.of());
+    }
+
+    public BoundaryWarpSideState withManuallyEditedTargets(final Set<String> identifiers) {
+        return new BoundaryWarpSideState(draft, preview, candidate, dirty, pendingEditCount,
+                calculatedDraftHash, safetyReport, identifiers);
+    }
 
     public BoundaryWarpSideState {
         draft = Objects.requireNonNull(draft, "draft");
@@ -32,6 +47,12 @@ public record BoundaryWarpSideState(
                 calculatedDraftHash, "calculatedDraftHash");
         safetyReport = Objects.requireNonNull(
                 safetyReport, "safetyReport");
+        manuallyEditedTargetIds = Set.copyOf(manuallyEditedTargetIds);
+        final Set<String> known = draft.stream().flatMap(request -> request.matches().stream())
+                .map(match -> match.id()).collect(java.util.stream.Collectors.toSet());
+        if (!known.containsAll(manuallyEditedTargetIds)) {
+            throw new IllegalArgumentException("Edited target IDs must belong to this Border draft");
+        }
         if (pendingEditCount < 0) {
             throw new IllegalArgumentException(
                     "Pending Border edit count must not be negative");
@@ -43,13 +64,13 @@ public record BoundaryWarpSideState(
             throw new IllegalArgumentException(
                     "An empty Border side cannot retain transient evaluation state");
         }
-        if (preview.isPresent() && !draft.equals(Optional.of(
-                preview.orElseThrow().request()))) {
+        if (preview.isPresent() && !sameRequestedPoints(
+                draft.orElseThrow(), preview.orElseThrow().request())) {
             throw new IllegalArgumentException(
                     "Boundary-warp preview must match its displayed draft");
         }
-        if (candidate.isPresent() && !draft.equals(Optional.of(
-                candidate.orElseThrow().request()))) {
+        if (candidate.isPresent() && !sameRequestedPoints(
+                draft.orElseThrow(), candidate.orElseThrow().request())) {
             throw new IllegalArgumentException(
                     "Boundary-warp candidate must match its displayed draft");
         }
@@ -89,6 +110,31 @@ public record BoundaryWarpSideState(
                 true, pendingEditCount, Optional.empty(), Optional.empty());
     }
 
+    /** Rebased handles can need a new calculation without containing a new edit. */
+    public boolean hasUnappliedChanges() {
+        if (!dirty || draft.isEmpty()) return false;
+        final var request = draft.orElseThrow();
+        if (request.priorWarp().isEmpty()) return true;
+        final var installed = request.priorWarp().orElseThrow();
+        final var border = installed.controls().stream().filter(control ->
+                control.atlasSide() == request.targetSide()
+                        && control.groupId().equals(org.atlasalign.application.manual.BoundaryWarpSolver.GROUP_ID))
+                .toList();
+        if (border.size() != request.matches().size()) return true;
+        for (final var match : request.matches()) {
+            final var baseline = request.baselineFor(match.id());
+            final var control = border.stream().filter(value -> value.id().equals(baseline.controlId()))
+                    .findFirst().orElse(null);
+            if (control == null || !control.sourcePoint().equals(baseline.sourcePoint())
+                    || match.included() == installed.constraints().releasedBorderControlIds().contains(control.id()))
+                return true;
+            if (match.included() && Math.hypot(
+                    control.targetPoint().x() - match.tissuePreviewPoint().x(),
+                    control.targetPoint().y() - match.tissuePreviewPoint().y()) > 1e-6) return true;
+        }
+        return false;
+    }
+
     /** The result of exactly one explicit calculation for this exact draft. */
     public static BoundaryWarpSideState calculated(
             final BoundaryWarpRequest request,
@@ -115,5 +161,19 @@ public record BoundaryWarpSideState(
             throw new IllegalStateException("SHA-256 is unavailable",
                     unavailable);
         }
+    }
+
+    private static boolean sameRequestedPoints(
+            final BoundaryWarpRequest displayed,
+            final BoundaryWarpRequest calculated) {
+        // A bilateral calculation rebases the second side against the first
+        // side's staged mesh. Its scientific precondition and installed
+        // baseline therefore differ, while the reviewer-authored point set
+        // remains identical.
+        return displayed.targetSide() == calculated.targetSide()
+                && displayed.contentRevision() == calculated.contentRevision()
+                && displayed.orientation() == calculated.orientation()
+                && displayed.sectionMode() == calculated.sectionMode()
+                && displayed.matches().equals(calculated.matches());
     }
 }

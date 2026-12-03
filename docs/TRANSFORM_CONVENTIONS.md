@@ -49,3 +49,31 @@ preview width and height produce slightly different effective factors.
 
 Preview sampling selects the nearest source pixel center. This affects only the
 temporary preview; no source pixels are resampled or overwritten.
+
+## Manual Setup full affine fitting
+
+`ApplySetupOutlineFit` composes a preview-to-preview affine correction after the
+current raw atlas-to-preview placement. The correction has positive determinant;
+the existing Direct/Reflected map remains responsible for anatomical reflection.
+The fitted map can rotate freely, scale its axes independently and skew. AP and
+cutting-plane tilt are separate immutable inputs to each fit. Disjoined corrections
+are applied after the shared map, once per explicitly assigned atlas side.
+
+Automatic/manual placement policy is saved with review content and restored by
+Undo/Redo. Legacy content uses `PRESERVED`, retaining its previous validation and
+saved matrices. New fitted content uses finite, invertible affine validation.
+No coordinate fitting operation edits source pixels, calibration, registration
+C/Z/T or the source-coordinate independent ROI editor.
+
+## Strict Border locality
+
+The outer-band geometry is measured in registration-preview source coordinates.
+If an installed manual warp exists, the currently displayed exterior samples
+are mapped back through that warp once when the Border request begins. The band
+width is `max(24, min(48, 0.18 × min(exterior bounding-box width, height)))`
+preview pixels. Distance is to the ordered segments of each actual exterior arc;
+disconnected arcs are not joined. Each source mesh triangle entirely outside
+the band retains the original installed preview-to-preview map. Mesh triangles
+intersecting the band form a transition fringe, so the guaranteed fixed core
+begins beyond the fringe, whose size depends on the actual source triangles.
+Later solver passes keep the original reference and do not move this band.

@@ -62,6 +62,23 @@ public final class SwingReviewWindow {
             final SourceSpaceExportService exportService,
             final ManualRoiExportService manualRoiExportService,
             final ReviewerRoiSession manualRoiSession) {
+        return open(sourceTitle, controller, exportService, manualRoiExportService, manualRoiSession, null);
+    }
+
+    public static JFrame open(final String sourceTitle, final ReviewController controller,
+            final SourceSpaceExportService exportService, final ManualRoiExportService manualRoiExportService,
+            final ReviewerRoiSession manualRoiSession,
+            final org.atlasalign.plugin.project.ReviewProjectContext projectContext) {
+        return open(sourceTitle, controller, exportService, manualRoiExportService,
+                manualRoiSession, projectContext, false);
+    }
+
+    /** Opens the standard shared review window in an explicitly selected manual-region mode. */
+    public static JFrame open(final String sourceTitle, final ReviewController controller,
+            final SourceSpaceExportService exportService, final ManualRoiExportService manualRoiExportService,
+            final ReviewerRoiSession manualRoiSession,
+            final org.atlasalign.plugin.project.ReviewProjectContext projectContext,
+            final boolean manualRegionMode) {
         Objects.requireNonNull(sourceTitle, "sourceTitle");
         Objects.requireNonNull(controller, "controller");
         if (!SwingUtilities.isEventDispatchThread()) {
@@ -77,11 +94,24 @@ public final class SwingReviewWindow {
                         manualRoiExportService, manualRoiSession, sourceTitle)
                 : new SwingReviewPanel(
                         controller, exportService, sourceTitle);
+        if (manualRegionMode) {
+            panel.setManualRegionMode(true);
+        }
+        final ChannelDisplayPanel channelDisplay = projectContext == null ? null : new ChannelDisplayPanel(controller, panel.canvas(),
+                new ChannelPreviewRenderer(projectContext.sourceImage(), controller.state().basis().sourceSnapshot().metadata(),
+                        controller.state().basis().previewDimensions().width(), controller.state().basis().previewDimensions().height()),
+                panel::setDisplayGeometryBlocked);
+        final org.atlasalign.plugin.project.ReviewProjectCoordinator project = projectContext == null ? null
+                : new org.atlasalign.plugin.project.ReviewProjectCoordinator(projectContext, controller, manualRoiSession, panel, frame);
         panel.setCloseHandler(frame::dispose);
         installEscapeCancellation(
                 frame.getRootPane(), panel::cancelCanvasInteraction);
         final KeyboardFocusManager focusManager = KeyboardFocusManager
                 .getCurrentKeyboardFocusManager();
+        installUndoRedo(
+                frame.getRootPane(), focusManager::getFocusOwner,
+                () -> panel.undoForShortcut(focusManager.getFocusOwner()),
+                () -> panel.redoForShortcut(focusManager.getFocusOwner()));
         installPlaneNavigation(
                 frame.getRootPane(), focusManager::getFocusOwner,
                 panel::nudgeCoronalLevel);
@@ -94,6 +124,12 @@ public final class SwingReviewWindow {
                                 frame, event, focusManager.getFocusOwner()),
                         focusManager.getFocusOwner(),
                         panel::nudgeCoronalLevel);
+        final KeyEventDispatcher historyDispatcher = event -> dispatchUndoRedo(
+                event, reviewWindowOwns(frame, event, focusManager.getFocusOwner()),
+                focusManager.getFocusOwner(),
+                () -> panel.undoForShortcut(focusManager.getFocusOwner()),
+                () -> panel.redoForShortcut(focusManager.getFocusOwner()));
+        focusManager.addKeyEventDispatcher(historyDispatcher);
         focusManager.addKeyEventDispatcher(escapeDispatcher);
         focusManager.addKeyEventDispatcher(planeDispatcher);
         frame.setDefaultCloseOperation(
@@ -101,17 +137,25 @@ public final class SwingReviewWindow {
         frame.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(final WindowEvent event) {
-                controller.close();
+                if (project == null) controller.close();
+                else project.requestClose(controller::close);
             }
 
             @Override
             public void windowClosed(final WindowEvent event) {
+                panel.canvas().dispose();
+                if (channelDisplay != null) channelDisplay.close();
+                if (project != null) project.close();
+                controller.close();
+                focusManager.removeKeyEventDispatcher(historyDispatcher);
                 focusManager.removeKeyEventDispatcher(escapeDispatcher);
                 focusManager.removeKeyEventDispatcher(planeDispatcher);
             }
         });
         frame.setLayout(new BorderLayout());
         frame.add(panel, BorderLayout.CENTER);
+        if (channelDisplay != null) frame.add(channelDisplay, BorderLayout.NORTH);
+        if (project != null) frame.add(project.footer(), BorderLayout.SOUTH);
         frame.pack();
         final Rectangle usable = GraphicsEnvironment
                 .getLocalGraphicsEnvironment()
@@ -148,10 +192,92 @@ public final class SwingReviewWindow {
     }
 
     /**
-     * Installs AP-plane arrows on the review root pane. A root-pane binding is
+     * Installs review-wide Undo/Redo bindings while allowing focused text
+     * editors to retain their native editing history. The two modifier forms
+     * are installed explicitly because Fiji runs on both macOS and Windows/
+     * Linux hosts, and a platform menu shortcut mask would only cover one of
+     * them.
+     */
+    static void installUndoRedo(
+            final JRootPane rootPane,
+            final Supplier<Component> focusOwner,
+            final BooleanSupplier undo,
+            final BooleanSupplier redo) {
+        final JRootPane checkedRoot = Objects.requireNonNull(
+                rootPane, "rootPane");
+        final Supplier<Component> checkedFocusOwner = Objects.requireNonNull(
+                focusOwner, "focusOwner");
+        final BooleanSupplier checkedUndo = Objects.requireNonNull(
+                undo, "undo");
+        final BooleanSupplier checkedRedo = Objects.requireNonNull(
+                redo, "redo");
+        installUndoRedoKey(checkedRoot, checkedFocusOwner, checkedUndo,
+                KeyEvent.VK_Z, KeyEvent.CTRL_DOWN_MASK,
+                "undo-review-control");
+        installUndoRedoKey(checkedRoot, checkedFocusOwner, checkedUndo,
+                KeyEvent.VK_Z, KeyEvent.META_DOWN_MASK,
+                "undo-review-command");
+        installUndoRedoKey(checkedRoot, checkedFocusOwner, checkedRedo,
+                KeyEvent.VK_Z,
+                KeyEvent.CTRL_DOWN_MASK | KeyEvent.SHIFT_DOWN_MASK,
+                "redo-review-control");
+        installUndoRedoKey(checkedRoot, checkedFocusOwner, checkedRedo,
+                KeyEvent.VK_Z,
+                KeyEvent.META_DOWN_MASK | KeyEvent.SHIFT_DOWN_MASK,
+                "redo-review-command");
+    }
+
+    private static void installUndoRedoKey(
+            final JRootPane rootPane,
+            final Supplier<Component> focusOwner,
+            final BooleanSupplier action,
+            final int keyCode,
+            final int modifiers,
+            final String actionKey) {
+        rootPane.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(
+                KeyStroke.getKeyStroke(keyCode, modifiers), actionKey);
+        rootPane.getActionMap().put(actionKey, new AbstractAction() {
+            @Override
+            public void actionPerformed(final ActionEvent event) {
+                if (isEditableTextFocus(focusOwner.get())) {
+                    return;
+                }
+                action.getAsBoolean();
+            }
+        });
+    }
+
+    static boolean dispatchUndoRedo(final KeyEvent event, final boolean owned,
+            final Component focusOwner, final BooleanSupplier undo,
+            final BooleanSupplier redo) {
+        if (!owned || event.isConsumed() || event.getKeyCode() != KeyEvent.VK_Z
+                || (!event.isControlDown() && !event.isMetaDown())
+                || event.isAltDown() || isEditableTextFocus(focusOwner)) return false;
+        if (event.getID() == KeyEvent.KEY_PRESSED) {
+            if (event.isShiftDown()) redo.getAsBoolean();
+            else undo.getAsBoolean();
+        }
+        event.consume();
+        return true;
+    }
+
+    static boolean isEditableTextFocus(final Component focusOwner) {
+        Component current = focusOwner;
+        while (current != null) {
+            if (current instanceof JTextComponent text
+                    && text.isEditable() && text.isEnabled()) {
+                return true;
+            }
+            current = current.getParent();
+        }
+        return false;
+    }
+
+    /**
+     * Installs AP-plane Page Up / Page Down keys on the review root pane. A root-pane binding is
      * more reliable than a global dispatcher in hosted AWT applications such
      * as Fiji on macOS, while Swing still gives focused editors, popups, lists,
-     * and sliders first refusal of their native arrow bindings.
+     * and sliders first refusal of their native navigation bindings.
      */
     static void installPlaneNavigation(
             final JRootPane rootPane,
@@ -165,10 +291,10 @@ public final class SwingReviewWindow {
                 navigation, "navigation");
         installPlaneNavigationKey(
                 checkedRoot, checkedFocusOwner, checkedNavigation,
-                KeyEvent.VK_LEFT, -1, "previous-atlas-plane");
+                KeyEvent.VK_PAGE_UP, -1, "previous-atlas-plane");
         installPlaneNavigationKey(
                 checkedRoot, checkedFocusOwner, checkedNavigation,
-                KeyEvent.VK_RIGHT, 1, "next-atlas-plane");
+                KeyEvent.VK_PAGE_DOWN, 1, "next-atlas-plane");
     }
 
     private static void installPlaneNavigationKey(
@@ -224,7 +350,7 @@ public final class SwingReviewWindow {
     }
 
     /**
-     * Restores review-wide AP-plane navigation without stealing the arrow
+     * Restores review-wide AP-plane navigation without stealing navigation
      * keys owned by an editor, popup, list, or another slider. Toolbar
      * buttons (notably Pan) deliberately do not opt out, so the reviewer can
      * continue changing atlas planes immediately after clicking them.
@@ -239,12 +365,12 @@ public final class SwingReviewWindow {
                 navigation, "navigation");
         if (!reviewWindowActive || event.getID() != KeyEvent.KEY_PRESSED
                 || event.getModifiersEx() != 0
-                || event.getKeyCode() != KeyEvent.VK_LEFT
-                && event.getKeyCode() != KeyEvent.VK_RIGHT
+                || event.getKeyCode() != KeyEvent.VK_PAGE_UP
+                && event.getKeyCode() != KeyEvent.VK_PAGE_DOWN
                 || preservesNativeArrowNavigation(focusOwner)) {
             return false;
         }
-        checkedNavigation.accept(event.getKeyCode() == KeyEvent.VK_LEFT
+        checkedNavigation.accept(event.getKeyCode() == KeyEvent.VK_PAGE_UP
                 ? -1 : 1);
         return true;
     }

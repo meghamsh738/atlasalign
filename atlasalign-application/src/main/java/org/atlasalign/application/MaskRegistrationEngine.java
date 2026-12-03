@@ -2,12 +2,18 @@ package org.atlasalign.application;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
 import org.atlasalign.core.AffineTransform2D;
 import org.atlasalign.core.BinaryMask;
 import org.atlasalign.core.CoordinateSpace2D;
+import org.atlasalign.core.MaskBounds;
 import org.atlasalign.core.Point2D;
 import org.atlasalign.core.SimilarityTransform2D;
 
@@ -21,6 +27,27 @@ public final class MaskRegistrationEngine {
     private static final double MAXIMUM_ROTATION = Math.toRadians(30);
     private static final int MAXIMUM_COMPLETE_BOUNDARY_POINTS =
             4_096;
+
+    /**
+     * Fits only the visible exterior of the atlas and the reviewed preview
+     * support, preserving the confirmed reflection state of the current pose.
+     *
+     * <p>This manual Setup operation is intentionally separate from
+     * {@link #register(BinaryMask, BinaryMask, AllenCoronalLevel,
+     * TissueGeometryResult)}. It has no 30-degree or anisotropy cap, and its
+     * symmetric boundary residual is measured entirely in preview pixels.</p>
+     */
+    public ManualSetupFit fitManualExterior(
+            final BinaryMask sourceAtlasMask,
+            final BinaryMask destinationReviewedMask,
+            final AffineTransform2D currentAtlasToPreview,
+            final BooleanSupplier cancelled) {
+        return new ManualExteriorAffineFitter().fit(
+                sourceAtlasMask,
+                destinationReviewedMask,
+                currentAtlasToPreview,
+                cancelled);
+    }
 
     public BaselineRegistrationProposal register(
             final BinaryMask atlasPlaneMask,
@@ -65,6 +92,158 @@ public final class MaskRegistrationEngine {
                 objective.mode(),
                 similarityDice,
                 affineDice);
+    }
+
+    /**
+     * For a new complete section, also consider an upright placement based on
+     * the central 98% of foreground along each axis. Small fragments can pull
+     * the boundary fit away from an otherwise intact section. Compare the two
+     * proposals on the full masks, including the omitted tails.
+     */
+    public BaselineRegistrationProposal registerInitialSection(
+            final BinaryMask atlasMask, final BinaryMask tissueMask,
+            final AllenCoronalLevel level, final TissueGeometryResult geometry) {
+        return registerInitialSection(atlasMask, tissueMask, level, geometry, Optional.empty());
+    }
+
+    /** A separately supported full outline can guide placement on a fragmented stain.
+     * All reported registration scores and the recorded geometry still use the primary stain mask. */
+    public BaselineRegistrationProposal registerInitialSection(
+            final BinaryMask atlasMask, final BinaryMask tissueMask,
+            final AllenCoronalLevel level, final TissueGeometryResult geometry,
+            final Optional<BinaryMask> provisionalFullOutline) {
+        final boolean useOutline = provisionalFullOutline.isPresent()
+                && geometry.geometry() == SectionGeometry.PARTIAL_OR_DAMAGED;
+        if (!useOutline && geometry.geometry() != SectionGeometry.FULL) {
+            return register(atlasMask, tissueMask, level, geometry);
+        }
+        final BinaryMask outline = useOutline ? provisionalFullOutline.orElseThrow() : tissueMask;
+        if (outline.width() != tissueMask.width() || outline.height() != tissueMask.height() || outline.isEmpty()) {
+            throw new IllegalArgumentException("A full-section outline must share the primary mask grid and contain tissue");
+        }
+        final BaselineRegistrationProposal guide = fitFullOutline(atlasMask, outline, level, geometry);
+        if (!useOutline) {
+            return guide;
+        }
+        // Keep the measured signal overlap separate from the outline used to locate the section.
+        return new BaselineRegistrationProposal(level, geometry, guide.similarity(), guide.affine(),
+                RegistrationObjectiveMode.PROVISIONAL_TISSUE_OUTLINE,
+                score(atlasMask, tissueMask, guide.similarity().asAffine()),
+                score(atlasMask, tissueMask, guide.affine()));
+    }
+
+    /**
+     * Places one atlas half against the photographed medial edge at the
+     * supplied level. The single global transform is a manual review start.
+     */
+    public BaselineRegistrationProposal registerProvisionalHalfOutline(
+            final BinaryMask atlasMask, final BinaryMask support, final AllenCoronalLevel level,
+            final PhotographedHalfOutline photographed) {
+        requireNonEmpty(atlasMask, "atlasMask");
+        requireNonEmpty(support, "support");
+        final boolean left = photographed.geometry().geometry() == SectionGeometry.IMAGE_LEFT_HALF;
+        final double angle = Math.atan(-photographed.slope());
+        final double cosine = Math.cos(angle);
+        final double sine = Math.sin(angle);
+        final int offset = support.width() + support.height();
+        final int[] normal = new int[2 * offset + 1];
+        final int[] along = new int[normal.length];
+        final BitSet observed = support.copyBits();
+        for (int index = observed.nextSetBit(0); index >= 0; index = observed.nextSetBit(index + 1)) {
+            final int x = index % support.width();
+            final int y = index / support.width();
+            normal[offset + (int) Math.round(cosine * x + sine * y)]++;
+            along[offset + (int) Math.round(-sine * x + cosine * y)]++;
+        }
+        final int tail = (observed.cardinality() - 1) / 100;
+        final int upper = observed.cardinality() - 1 - tail;
+        final double outer = coordinateAtRank(normal, left ? tail : upper) - offset;
+        final double top = coordinateAtRank(along, tail) - offset;
+        final double bottom = coordinateAtRank(along, upper) - offset;
+        final double tissueMedial = cosine * photographed.intercept();
+        final double atlasMedial = (atlasMask.width() - 1.0) / 2.0;
+        final MaskBounds atlas = centralBounds(atlasMask);
+        final double atlasOuter = left ? atlas.minimumX() : atlas.maximumX();
+        final double scaleX = (tissueMedial - outer) / (atlasMedial - atlasOuter);
+        final double scaleY = (bottom - top) / (atlas.maximumY() - atlas.minimumY());
+        final TissueGeometryResult geometry = photographed.geometry();
+        if (!Double.isFinite(scaleX) || !Double.isFinite(scaleY)
+                || Math.min(scaleX, scaleY) < 0.02 || Math.max(scaleX, scaleY) > 50
+                || Math.max(scaleX, scaleY) / Math.min(scaleX, scaleY) > 2) {
+            final BaselineRegistrationProposal outline = register(atlasMask, support, level, geometry);
+            return new BaselineRegistrationProposal(level, geometry, outline.similarity(), outline.affine(),
+                    RegistrationObjectiveMode.PROVISIONAL_HALF_OUTLINE, outline.similarityDice(), outline.affineDice());
+        }
+        final double translationNormal = tissueMedial - scaleX * atlasMedial;
+        final double translationAlong = top - scaleY * atlas.minimumY();
+        final AffineTransform2D placed = new AffineTransform2D(CoordinateSpace2D.ATLAS_PLANE_PIXEL,
+                CoordinateSpace2D.PREVIEW_PIXEL,
+                cosine * scaleX, -sine * scaleY, cosine * translationNormal - sine * translationAlong,
+                sine * scaleX, cosine * scaleY, sine * translationNormal + cosine * translationAlong);
+        final double uniformScale = Math.sqrt(scaleX * scaleY);
+        final double atlasMidY = (atlas.minimumY() + atlas.maximumY()) / 2.0;
+        final double uniformNormal = tissueMedial - uniformScale * atlasMedial;
+        final double uniformAlong = (top + bottom) / 2.0 - uniformScale * atlasMidY;
+        final SimilarityTransform2D similarity = new SimilarityTransform2D(CoordinateSpace2D.ATLAS_PLANE_PIXEL,
+                CoordinateSpace2D.PREVIEW_PIXEL, uniformScale, angle,
+                cosine * uniformNormal - sine * uniformAlong, sine * uniformNormal + cosine * uniformAlong);
+        return new BaselineRegistrationProposal(level, geometry, similarity, placed,
+                RegistrationObjectiveMode.PROVISIONAL_HALF_OUTLINE,
+                score(atlasMask, support, similarity.asAffine()), score(atlasMask, support, placed));
+    }
+
+    private BaselineRegistrationProposal fitFullOutline(final BinaryMask atlasMask, final BinaryMask outline,
+            final AllenCoronalLevel level, final TissueGeometryResult geometry) {
+        final BaselineRegistrationProposal baseline = register(atlasMask, outline, level, geometry);
+        if (baseline.affineDice() == 1.0) {
+            return baseline;
+        }
+        final MaskBounds atlas = centralBounds(atlasMask);
+        final MaskBounds tissue = centralBounds(outline);
+        if (Math.min(atlas.width(), atlas.height()) < 2 || Math.min(tissue.width(), tissue.height()) < 2) {
+            return baseline;
+        }
+        final double sx = (double) (tissue.width() - 1) / (atlas.width() - 1);
+        final double sy = (double) (tissue.height() - 1) / (atlas.height() - 1);
+        final AffineTransform2D upright = new AffineTransform2D(
+                CoordinateSpace2D.ATLAS_PLANE_PIXEL, CoordinateSpace2D.PREVIEW_PIXEL,
+                sx, 0, tissue.minimumX() - sx * atlas.minimumX(),
+                0, sy, tissue.minimumY() - sy * atlas.minimumY());
+        if (!plausible(upright)) {
+            return baseline;
+        }
+        final double outlineDice = score(atlasMask, outline, upright);
+        if (outlineDice <= baseline.affineDice()) {
+            return baseline;
+        }
+        return new BaselineRegistrationProposal(level, geometry, baseline.similarity(), upright,
+                RegistrationObjectiveMode.FULL_SECTION_EXTENT_DICE,
+                baseline.similarityDice(), outlineDice);
+    }
+
+    private static MaskBounds centralBounds(final BinaryMask mask) {
+        final int[] columns = new int[mask.width()];
+        final int[] rows = new int[mask.height()];
+        final BitSet foreground = mask.copyBits();
+        for (int i = foreground.nextSetBit(0); i >= 0; i = foreground.nextSetBit(i + 1)) {
+            columns[i % mask.width()]++;
+            rows[i / mask.width()]++;
+        }
+        final int lastRank = foreground.cardinality() - 1;
+        final int tail = lastRank / 100;
+        return new MaskBounds(coordinateAtRank(columns, tail), coordinateAtRank(rows, tail),
+                coordinateAtRank(columns, lastRank - tail), coordinateAtRank(rows, lastRank - tail));
+    }
+
+    private static int coordinateAtRank(final int[] histogram, final int rank) {
+        int cumulative = 0;
+        for (int coordinate = 0; coordinate < histogram.length; coordinate++) {
+            cumulative += histogram[coordinate];
+            if (cumulative > rank) {
+                return coordinate;
+            }
+        }
+        throw new IllegalArgumentException("Foreground rank exceeds mask population");
     }
 
     private static SimilarityTransform2D initialSimilarity(
@@ -355,6 +534,7 @@ public final class MaskRegistrationEngine {
             NearestPointIndex sourceIndex,
             NearestPointIndex destinationIndex,
             double[] pointDistances,
+            Map<AffineTransform2D, Double> evaluatedPoses,
             RegistrationObjectiveMode mode) {
 
         static RegistrationObjective create(
@@ -394,10 +574,17 @@ public final class MaskRegistrationEngine {
                     new double[Math.addExact(
                             sourceBoundary.size(),
                             destinationBoundary.size())],
+                    new HashMap<>(),
                     mode);
         }
 
         double score(final AffineTransform2D transform) {
+            // Coordinate descent revisits the same pose as trial steps reverse.
+            // These scores belong only to this immutable pair of boundaries.
+            return evaluatedPoses.computeIfAbsent(transform, this::boundaryScore);
+        }
+
+        private double boundaryScore(final AffineTransform2D transform) {
             final AffineTransform2D inverse = transform.inverse();
             final int sourceSize = sourceBoundary.size();
             final int taskCount = Math.min(

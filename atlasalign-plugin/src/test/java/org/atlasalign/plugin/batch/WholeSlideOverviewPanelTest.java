@@ -1,5 +1,6 @@
 package org.atlasalign.plugin.batch;
 
+import javax.swing.JPanel;
 import static org.junit.jupiter.api.Assertions.*;
 import ij.ImagePlus;
 import ij.gui.Roi;
@@ -55,6 +56,158 @@ class WholeSlideOverviewPanelTest {
         }
     }
 
+    @Test void rectangleMarkingMapsTheDisplayedDragBackToSourceCoordinates() throws Exception {
+        final var image = new ImagePlus("slide", new ByteProcessor(100, 100));
+        final var items = new BatchInputFactory().markedSections(image,
+                List.of(new Roi(0, 0, 20, 20)), 264, 0);
+        final var emittedId = new java.util.concurrent.atomic.AtomicReference<String>();
+        final var emittedVertices = new java.util.concurrent.atomic.AtomicReference<List<org.atlasalign.core.Point2D>>();
+        final var panel = new WholeSlideOverviewPanel(index -> fail("Marking must not select a section"));
+        panel.setMarkerCompletedListener((id, vertices) -> {
+            emittedId.set(id);
+            emittedVertices.set(vertices);
+        });
+        final var imageField = WholeSlideOverviewPanel.class.getDeclaredField("image");
+        imageField.setAccessible(true);
+        final var workerField = WholeSlideOverviewPanel.class.getDeclaredField("worker");
+        workerField.setAccessible(true);
+        SwingUtilities.invokeAndWait(() -> {
+            panel.showSections(items, 0, 1);
+            try {
+                ((javax.swing.SwingWorker<?, ?>) workerField.get(panel)).cancel(true);
+                imageField.set(panel, new BufferedImage(100, 100,
+                        BufferedImage.TYPE_INT_RGB));
+            } catch (IllegalAccessException error) {
+                throw new AssertionError(error);
+            }
+            panel.setSize(440, 280);
+            panel.doLayout();
+            final var canvas = (JPanel) panel.getComponent(0);
+            panel.setMarkingEnabled(true);
+            final var rectangle = (javax.swing.JToggleButton) find(panel,
+                    "batchMarkRectangle");
+            rectangle.doClick();
+            final var mapping = WholeSlideOverviewPanel.sourceToView(100, 100,
+                    100, 100, canvas.getWidth(), canvas.getHeight(), 1, 0, 0);
+            final var first = mapping.transform(new Point2D.Double(12, 18), null);
+            final var second = mapping.transform(new Point2D.Double(72, 68), null);
+            canvas.dispatchEvent(new java.awt.event.MouseEvent(canvas,
+                    java.awt.event.MouseEvent.MOUSE_PRESSED, 1,
+                    java.awt.event.InputEvent.BUTTON1_DOWN_MASK,
+                    (int) first.getX(), (int) first.getY(), 1, false,
+                    java.awt.event.MouseEvent.BUTTON1));
+            canvas.dispatchEvent(new java.awt.event.MouseEvent(canvas,
+                    java.awt.event.MouseEvent.MOUSE_DRAGGED, 2,
+                    java.awt.event.InputEvent.BUTTON1_DOWN_MASK,
+                    (int) second.getX(), (int) second.getY(), 0, false,
+                    java.awt.event.MouseEvent.NOBUTTON));
+            canvas.dispatchEvent(new java.awt.event.MouseEvent(canvas,
+                    java.awt.event.MouseEvent.MOUSE_RELEASED, 3, 0,
+                    (int) second.getX(), (int) second.getY(), 1, false,
+                    java.awt.event.MouseEvent.BUTTON1));
+            panel.removeNotify();
+        });
+        assertEquals(items.get(0).section().id(), emittedId.get());
+        final var vertices = emittedVertices.get();
+        assertNotNull(vertices);
+        assertEquals(4, vertices.size());
+        assertEquals(12, vertices.stream().mapToDouble(
+                org.atlasalign.core.Point2D::x).min().orElseThrow(), 1.5);
+        assertEquals(72, vertices.stream().mapToDouble(
+                org.atlasalign.core.Point2D::x).max().orElseThrow(), 1.5);
+        assertEquals(18, vertices.stream().mapToDouble(
+                org.atlasalign.core.Point2D::y).min().orElseThrow(), 1.5);
+        assertEquals(68, vertices.stream().mapToDouble(
+                org.atlasalign.core.Point2D::y).max().orElseThrow(), 1.5);
+    }
+
+    @Test void unfinishedPolygonDraftSurvivesViewChangesUntilExplicitCancel(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Exception {
+        final var image = new ImagePlus("draft slide",
+                new ByteProcessor(100, 80));
+        final var otherImage = new ImagePlus("other draft slide",
+                new ByteProcessor(90, 70));
+        final BatchInputFactory factory = new BatchInputFactory();
+        final BatchSourceContext source = factory
+                .wholeSlideSource(image);
+        final BatchSourceContext otherSource = factory
+                .wholeSlideSource(otherImage);
+        final BatchProjectSession project = new BatchProjectSession(
+                "draft view", directory, List.of(), List.of(source, otherSource));
+        final SlideSectionProposal firstProposal = project.addManualProposal(
+                source.id(), "First crop", WholeSlideOverviewPanel.rectangleVertices(
+                        new org.atlasalign.core.Point2D(4, 4),
+                        new org.atlasalign.core.Point2D(35, 35)), null);
+        final SlideSectionProposal otherProposal = project.addManualProposal(
+                otherSource.id(), "Other crop", WholeSlideOverviewPanel.rectangleVertices(
+                        new org.atlasalign.core.Point2D(5, 5),
+                        new org.atlasalign.core.Point2D(40, 40)), null);
+        final var panel = new WholeSlideOverviewPanel(index ->
+                fail("An unfinished draft must not create/select an accepted section"));
+        final var imageField = WholeSlideOverviewPanel.class.getDeclaredField("image");
+        imageField.setAccessible(true);
+        final var workerField = WholeSlideOverviewPanel.class.getDeclaredField("worker");
+        workerField.setAccessible(true);
+
+        SwingUtilities.invokeAndWait(() -> {
+            panel.showProject(project, 1);
+            try {
+                ((javax.swing.SwingWorker<?, ?>) workerField.get(panel)).cancel(true);
+                imageField.set(panel, new BufferedImage(90, 70,
+                        BufferedImage.TYPE_INT_RGB));
+            } catch (IllegalAccessException error) {
+                throw new AssertionError(error);
+            }
+            panel.setSize(600, 480);
+            panel.doLayout();
+            final var canvas = (JPanel) panel.getComponent(0);
+            final var mapping = WholeSlideOverviewPanel.sourceToView(90, 70,
+                    90, 70, canvas.getWidth(), canvas.getHeight(), 1, 0, 0);
+            panel.setMarkingEnabled(true);
+            panel.setMarkerMode(WholeSlideOverviewPanel.MarkerMode.POLYGON);
+            for (final Point2D.Double sourcePoint : List.of(
+                    new Point2D.Double(12, 15), new Point2D.Double(51, 19))) {
+                final Point2D.Double viewPoint = (Point2D.Double) mapping
+                        .transform(sourcePoint, new Point2D.Double());
+                canvas.dispatchEvent(new java.awt.event.MouseEvent(canvas,
+                        java.awt.event.MouseEvent.MOUSE_CLICKED, 1, 0,
+                        (int) viewPoint.x, (int) viewPoint.y, 1, false,
+                        java.awt.event.MouseEvent.BUTTON1));
+            }
+            final MarkerDraft saved = project.markerDraft(otherSource.id())
+                    .orElseThrow();
+            assertEquals(MarkerDraft.Mode.POLYGON, saved.mode());
+            assertEquals(2, saved.points().size());
+            assertTrue(saved.points().get(0).x() < saved.points().get(1).x(),
+                    "Polygon vertices retain their entered order");
+
+            panel.setMarkingEnabled(false);
+            panel.showProject(project, 1);
+            assertEquals(saved, project.markerDraft(otherSource.id()).orElseThrow(),
+                    "Changing tools and refreshing the source keeps the same draft");
+
+            project.selectProposal(firstProposal.id());
+            panel.showProject(project, 1);
+            assertTrue(project.markerDraft(source.id()).isEmpty(),
+                    "A draft remains scoped to its original verified source");
+            assertEquals(saved, project.markerDraft(otherSource.id()).orElseThrow());
+            project.selectProposal(otherProposal.id());
+            panel.showProject(project, 1);
+            assertEquals(saved, project.markerDraft(otherSource.id()).orElseThrow(),
+                    "Returning to a source restores its unfinished points and mode");
+            assertTrue(project.items().isEmpty());
+            assertEquals(List.of(firstProposal.id(), otherProposal.id()),
+                    project.proposals().stream().map(SlideSectionProposal::id).toList(),
+                    "A draft does not change pending proposals or accepted sections");
+
+            panel.cancelMarking();
+            assertTrue(project.markerDraft(otherSource.id()).isEmpty(),
+                    "Only the explicit Cancel action discards the saved draft");
+            panel.removeNotify();
+        });
+    }
+
     @Test void boundedWholeSlideCopyPreservesPixelsCalibrationDisplayAndOverlay() {
         final var pixels = new ByteProcessor(2048, 1200);
         pixels.set(1, 1, 255);
@@ -77,6 +230,91 @@ class WholeSlideOverviewPanelTest {
         assertEquals(before, new ImagePlusSourceImage(image).snapshot());
         assertSame(roi, image.getRoi()); assertSame(overlay, image.getOverlay());
         assertEquals(10, image.getDisplayRangeMin()); assertEquals(190, image.getDisplayRangeMax());
+    }
+
+    @Test void pendingProposalOwnsMoveAndSplitWhenAnAcceptedSectionWasSelected(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        verifyPendingProposalDrag(directory, true);
+    }
+
+    @Test void pendingProposalDragUsesReleasePositionWithoutMotionEvents(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        verifyPendingProposalDrag(directory, false);
+    }
+
+    private void verifyPendingProposalDrag(final java.nio.file.Path directory,
+            final boolean sendMotionEvent) throws Exception {
+        final var image = new ImagePlus("slide", new ByteProcessor(100, 100));
+        final var items = new BatchInputFactory().markedSections(image,
+                List.of(new Roi(0, 0, 100, 100)), 264, 0);
+        final var project = new BatchProjectSession("pending selection", directory, items);
+        final var proposal = project.addManualProposal(
+                project.primarySource().orElseThrow().id(), "pending marker",
+                WholeSlideOverviewPanel.rectangleVertices(
+                        new org.atlasalign.core.Point2D(20, 20),
+                        new org.atlasalign.core.Point2D(60, 60)), null);
+        final var moved = new java.util.concurrent.atomic.AtomicReference<String>();
+        final var split = new java.util.concurrent.atomic.AtomicReference<String>();
+        final var movedVertices = new java.util.concurrent.atomic.AtomicReference<
+                List<org.atlasalign.core.Point2D>>();
+        final var panel = new WholeSlideOverviewPanel(index ->
+                fail("A pending marker edit must not select an accepted section"));
+        panel.setMarkerEditCompletedListener((id, vertices) -> {
+            moved.set(id);
+            movedVertices.set(vertices);
+        },
+                (id, vertices) -> fail("The accepted section must stay unchanged"));
+        panel.setSplitLineCompletedListener((id, line) -> split.set(id));
+        final var imageField = WholeSlideOverviewPanel.class.getDeclaredField("image");
+        imageField.setAccessible(true);
+        final var workerField = WholeSlideOverviewPanel.class.getDeclaredField("worker");
+        workerField.setAccessible(true);
+        SwingUtilities.invokeAndWait(() -> {
+            panel.showProject(project, 1);
+            try {
+                ((javax.swing.SwingWorker<?, ?>) workerField.get(panel)).cancel(true);
+                imageField.set(panel, new BufferedImage(100, 100, BufferedImage.TYPE_INT_RGB));
+            } catch (IllegalAccessException error) {
+                throw new AssertionError(error);
+            }
+            panel.setSize(600, 480);
+            panel.doLayout();
+            final var canvas = (JPanel) panel.getComponent(0);
+            final var mapping = WholeSlideOverviewPanel.sourceToView(100, 100,
+                    100, 100, canvas.getWidth(), canvas.getHeight(), 1, 0, 0);
+            panel.setMarkingEnabled(true);
+            panel.setMarkerMode(WholeSlideOverviewPanel.MarkerMode.EDIT);
+            drag(canvas, mapping.transform(new Point2D.Double(35, 35), null),
+                    mapping.transform(new Point2D.Double(45, 45), null), sendMotionEvent);
+            assertEquals(proposal.id(), moved.get(), "Move must target the pending proposal");
+            assertEquals(30, movedVertices.get().get(0).x(), 0.5,
+                    "Use the final release position, not the last motion preview");
+            assertEquals(30, movedVertices.get().get(0).y(), 0.5);
+            panel.setMarkerMode(WholeSlideOverviewPanel.MarkerMode.SPLIT);
+            drag(canvas, mapping.transform(new Point2D.Double(40, 10), null),
+                    mapping.transform(new Point2D.Double(40, 70), null), sendMotionEvent);
+            assertEquals(proposal.id(), split.get(), "Split must target the pending proposal");
+            panel.removeNotify();
+        });
+    }
+
+    private static void drag(final JPanel canvas,
+            final Point2D start, final Point2D end, final boolean sendMotionEvent) {
+        canvas.dispatchEvent(new java.awt.event.MouseEvent(canvas,
+                java.awt.event.MouseEvent.MOUSE_PRESSED, 1,
+                java.awt.event.InputEvent.BUTTON1_DOWN_MASK,
+                (int) start.getX(), (int) start.getY(), 1, false,
+                java.awt.event.MouseEvent.BUTTON1));
+        if (sendMotionEvent) canvas.dispatchEvent(new java.awt.event.MouseEvent(canvas,
+                java.awt.event.MouseEvent.MOUSE_DRAGGED, 2,
+                java.awt.event.InputEvent.BUTTON1_DOWN_MASK,
+                (int) ((start.getX() + end.getX()) / 2),
+                (int) ((start.getY() + end.getY()) / 2), 0, false,
+                java.awt.event.MouseEvent.NOBUTTON));
+        canvas.dispatchEvent(new java.awt.event.MouseEvent(canvas,
+                java.awt.event.MouseEvent.MOUSE_RELEASED, 3, 0,
+                (int) end.getX(), (int) end.getY(), 1, false,
+                java.awt.event.MouseEvent.BUTTON1));
     }
 
     @Test void requestedPlaneDoesNotChangeActiveChannelSliceOrCalibration() {
@@ -115,22 +353,38 @@ class WholeSlideOverviewPanelTest {
             catch (IllegalAccessException error) { throw new AssertionError(error); }
             panel.setSize(440, 280); panel.doLayout();
             final var canvas = (javax.swing.JPanel) panel.getComponent(0);
-            final var controls = (javax.swing.JPanel) panel.getComponent(1);
-            ((javax.swing.JButton) controls.getComponent(2)).doClick();
+            ((javax.swing.JButton) find(panel, "batchOverviewZoomIn")).doClick();
             final var mapping = WholeSlideOverviewPanel.sourceToView(100, 100, 100, 100,
                     canvas.getWidth(), canvas.getHeight(), 1.5, 0, 0);
             final var target = mapping.transform(new Point2D.Double(65, 65), null);
             final var event = new java.awt.event.MouseEvent(canvas,
                     java.awt.event.MouseEvent.MOUSE_RELEASED, 1, 0,
                     (int) target.getX(), (int) target.getY(), 1, false);
-            assertTrue(canvas.getToolTipText(event).startsWith("2. "));
+            assertTrue(canvas.getToolTipText(event).startsWith("S2. "));
             canvas.dispatchEvent(event);
             assertEquals(1, selected.get());
-            ((javax.swing.JButton) controls.getComponent(0)).doClick();
+            ((javax.swing.JButton) find(panel, "batchOverviewFit")).doClick();
             try { assertEquals(1.0, zoomField.getDouble(panel)); }
             catch (IllegalAccessException error) { throw new AssertionError(error); }
             panel.removeNotify();
         });
+    }
+
+    private static java.awt.Component find(
+            final java.awt.Container root,
+            final String name) {
+        for (final java.awt.Component child : root.getComponents()) {
+            if (name.equals(child.getName())) {
+                return child;
+            }
+            if (child instanceof java.awt.Container container) {
+                final java.awt.Component result = find(container, name);
+                if (result != null) {
+                    return result;
+                }
+            }
+        }
+        return null;
     }
 
     @Test void wholeSlideFailsClosedOnPostReadSourceChange() {

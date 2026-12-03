@@ -1,5 +1,7 @@
 package org.atlasalign.deepslice;
 
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Objects;
@@ -40,9 +42,8 @@ public final class AtlasAlignDeepSliceRuntime {
      *
      * @param installationDirectory finalized external runtime directory
      * @param timeout maximum duration of one worker inference
-     * @param temporaryBase private snapshot and request storage, preferably on
-     *                      the same external drive as the runtime
-     * @return verified, sandboxed provider; close it to remove its snapshot
+     * @param temporaryBase local work directory for the prepared model and temporary requests
+     * @return verified, sandboxed provider. The prepared model is reusable across reviews.
      */
     public static DeepSliceProcessBridge open(
             final Path installationDirectory,
@@ -61,6 +62,16 @@ public final class AtlasAlignDeepSliceRuntime {
                 TRUSTED_RELEASE,
                 Objects.requireNonNull(timeout, "timeout"),
                 Objects.requireNonNull(temporaryBase, "temporaryBase"));
+    }
+
+    /** A cheap UI readiness check. Opening still verifies the full contents. */
+    public static boolean suggestsLevelByDefault(final Path installation, final Path work) {
+        final String manifest = DeepSliceInstallationRepository.MANIFEST_FILENAME;
+        final Path marker = DeepSliceProcessBridge.fastOpeningMarker(installation, work, TRUSTED_RELEASE);
+        return Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
+                && Files.isRegularFile(installation.resolve(manifest), LinkOption.NOFOLLOW_LINKS)
+                && Files.isRegularFile(DeepSliceProcessBridge.preparedPath(work, TRUSTED_RELEASE)
+                        .resolve(manifest), LinkOption.NOFOLLOW_LINKS);
     }
 
     static DeepSliceReleaseDescriptor trustedRelease() {

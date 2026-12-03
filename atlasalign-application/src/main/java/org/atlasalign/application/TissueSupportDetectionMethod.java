@@ -9,5 +9,8 @@ package org.atlasalign.application;
  */
 public enum TissueSupportDetectionMethod {
     SEGMENTATION_MASK,
-    FLUORESCENCE_LOCAL_CONTRAST
+    FLUORESCENCE_LOCAL_CONTRAST,
+    PALE_BRIGHTFIELD_OUTLINE,
+    FLUORESCENCE_LOW_SIGNAL_OUTLINE,
+    BACKGROUND_NOISE_ENVELOPE
 }

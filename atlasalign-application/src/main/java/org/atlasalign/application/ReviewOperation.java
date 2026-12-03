@@ -6,6 +6,7 @@ public enum ReviewOperation {
     ROTATE,
     SCALE,
     APPLY_ASSISTED_BOUNDARY_FIT,
+    APPLY_SETUP_OUTLINE_FIT,
     APPLY_MANUAL_BOUNDARY_WARP,
     ENTER_MANUAL_REFINEMENT,
     SET_CORONAL_LEVEL,
@@ -49,5 +50,6 @@ public enum ReviewOperation {
     UNDO,
     REDO,
     ACCEPT,
-    REVOKE_ACCEPTANCE
+    REVOKE_ACCEPTANCE,
+    REOPEN_PROJECT
 }

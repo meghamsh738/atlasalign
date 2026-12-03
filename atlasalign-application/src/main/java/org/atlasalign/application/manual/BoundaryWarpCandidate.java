@@ -12,7 +12,7 @@ public record BoundaryWarpCandidate(
         double safeStepFraction,
         List<ManualWarpControl> replacementControls,
         ManualHemisphereWarp2D validatedWarp,
-        ManualHemisphereWarp2D previewDeltaWarp,
+        BoundaryWarpPreviewMapping previewDeltaWarp,
         String solverRevision,
         String inputHash,
         Optional<ManualWarpSafetyReport> limitingSafetyReport) {
@@ -50,7 +50,7 @@ public record BoundaryWarpCandidate(
             final double safeStepFraction,
             final List<ManualWarpControl> replacementControls,
             final ManualHemisphereWarp2D validatedWarp,
-            final ManualHemisphereWarp2D previewDeltaWarp,
+            final BoundaryWarpPreviewMapping previewDeltaWarp,
             final String solverRevision,
             final String inputHash) {
         this(request, matches, auditedMatches, safeStepFraction,

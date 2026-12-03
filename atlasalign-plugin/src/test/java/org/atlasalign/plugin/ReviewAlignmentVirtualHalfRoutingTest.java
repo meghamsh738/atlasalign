@@ -22,7 +22,9 @@ import org.atlasalign.application.ManualFallbackReason;
 import org.atlasalign.application.RegistrationPreview;
 import org.atlasalign.application.SectionGeometry;
 import org.atlasalign.application.SyntheticPixelReviewPolicy;
+import org.atlasalign.application.TissueGeometryClassifier;
 import org.atlasalign.application.TissueGeometryResult;
+import org.atlasalign.application.TissueSegmenter;
 import org.atlasalign.application.VirtualHalfBackgroundStrategy;
 import org.atlasalign.application.VirtualHalfMode;
 import org.atlasalign.application.VirtualHalfPayloadHashes;
@@ -37,6 +39,29 @@ import org.junit.jupiter.api.Test;
 
 /** Focused tests for Phase 5 virtual-half inference routing. */
 class ReviewAlignmentVirtualHalfRoutingTest {
+
+    @Test
+    void halfAtlasSearchHonorsSuppliedLevelAndLeavesDisjoinedPiecesOnTheirExistingRoute() {
+        final int width = 80;
+        final int height = 100;
+        final float[] photo = new float[width * height];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x <= 40; x++) {
+                if (Math.hypot((x - 40) / 27.0, (y - 50) / 37.0) <= 1) {
+                    photo[y * width + x] = 90 + (x + y) % 16;
+                }
+            }
+        }
+        final var segmented = new TissueSegmenter().segment(width, height, photo);
+        final var classifier = new TissueGeometryClassifier();
+        final var geometry = classifier.classify(segmented.mask());
+        assertTrue(ReviewAlignmentCommand.halfMatchSupportGeometry(
+                classifier, geometry, geometry, segmented, true, false).isPresent());
+        assertTrue(ReviewAlignmentCommand.halfMatchSupportGeometry(
+                classifier, geometry, geometry, segmented, false, false).isEmpty());
+        assertTrue(ReviewAlignmentCommand.halfMatchSupportGeometry(
+                classifier, geometry, geometry, segmented, true, true).isEmpty());
+    }
 
     @Test
     void notApplicableSendsOriginalPreviewOnceWithoutSyntheticProvenance() {

@@ -19,6 +19,83 @@ public final class ReviewerRoiSession {
 
     public static final int MAXIMUM_HISTORY = 100;
 
+    public enum TrimStatus {
+        READY,
+        NO_CHANGE,
+        WOULD_EMPTY_ROI
+    }
+
+    /** One closed source-space contour in an immutable trim preview. */
+    public record TrimContour(
+            RoiPartOperation operation,
+            List<Point2D> vertices) {
+        public TrimContour {
+            operation = Objects.requireNonNull(operation, "operation");
+            vertices = List.copyOf(Objects.requireNonNull(vertices,
+                    "vertices"));
+            if (vertices.size() < 3 || vertices.stream().anyMatch(point ->
+                    point == null || !Double.isFinite(point.x())
+                            || !Double.isFinite(point.y()))) {
+                throw new IllegalArgumentException(
+                        "Trim contours require at least three finite points");
+            }
+        }
+    }
+
+    /** Read-only, revision-bound result of a requested ROI trim. */
+    public static final class TrimPreview {
+        private final String roiId;
+        private final long baseRevision;
+        private final ReviewerRoi originalRoi;
+        private final TrimStatus status;
+        private final List<List<TrimContour>> affectedComponents;
+        private final List<TrimContour> remainingContours;
+
+        private TrimPreview(final String roiId, final long baseRevision,
+                final ReviewerRoi originalRoi, final TrimStatus status,
+                final List<List<TrimContour>> affectedComponents,
+                final List<TrimContour> remainingContours) {
+            this.roiId = requireText(roiId, "roiId");
+            if (baseRevision < 0) {
+                throw new IllegalArgumentException(
+                        "Trim preview revision must be non-negative");
+            }
+            this.baseRevision = baseRevision;
+            this.originalRoi = Objects.requireNonNull(originalRoi,
+                    "originalRoi");
+            this.status = Objects.requireNonNull(status, "status");
+            this.affectedComponents = List.copyOf(Objects.requireNonNull(
+                    affectedComponents, "affectedComponents").stream()
+                    .map(List::copyOf).toList());
+            this.remainingContours = List.copyOf(Objects.requireNonNull(
+                    remainingContours, "remainingContours"));
+        }
+
+        public String roiId() {
+            return roiId;
+        }
+
+        public long baseRevision() {
+            return baseRevision;
+        }
+
+        public ReviewerRoi originalRoi() {
+            return originalRoi;
+        }
+
+        public TrimStatus status() {
+            return status;
+        }
+
+        public List<List<TrimContour>> affectedComponents() {
+            return affectedComponents;
+        }
+
+        public List<TrimContour> remainingContours() {
+            return remainingContours;
+        }
+    }
+
     public record Snapshot(
             String sectionId,
             int sourceWidth,
@@ -244,6 +321,221 @@ public final class ReviewerRoiSession {
         return roiId;
     }
 
+    /**
+     * Adds an atlas-derived shape from all of its rings. Even-odd ring
+     * nesting keeps annotation holes and disconnected pieces intact.
+     */
+    public synchronized String createFromGuideEvenOdd(
+            final String requestedName,
+            final ReviewerRoiSide side,
+            final ReviewerRoiGuideLink guideLink,
+            final List<List<Point2D>> sourceLoops) {
+        final List<List<Point2D>> loops = List.copyOf(Objects.requireNonNull(
+                sourceLoops, "sourceLoops").stream().map(loop -> {
+                    final List<Point2D> checked = List.copyOf(
+                            Objects.requireNonNull(loop, "source loop"));
+                    if (checked.size() < 3) {
+                        throw new IllegalArgumentException(
+                                "Every atlas region outline needs at least three points");
+                    }
+                    return checked.stream().map(this::requireInsideSource)
+                            .toList();
+                }).toList());
+        if (loops.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Atlas region placement requires at least one outline");
+        }
+        final var regionArea = ReviewerRoiGeometry.areaOfEvenOddLoops(loops);
+        final List<TrimContour> contours = ReviewerRoiGeometry.roiContours(
+                regionArea);
+        if (contours.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "The selected atlas region has no placeable area");
+        }
+        final String name = uniqueName(requestedName, Optional.empty());
+        final String roiId = nextId("roi");
+        final ReviewerRoi template = new ReviewerRoi(roiId, name,
+                Objects.requireNonNull(side, "side"),
+                Optional.of(Objects.requireNonNull(guideLink, "guideLink")),
+                List.of(), true, true);
+        final ReviewerRoi added = ReviewerRoiGeometry.withContours(
+                template, contours, nextId("region"));
+        ManualRoiFootprint.rasterize(added, sourceWidth, sourceHeight);
+        mutate(() -> {
+            final List<ReviewerRoi> updated = new ArrayList<>(rois);
+            updated.add(added);
+            rois = List.copyOf(updated);
+            activeRoiId = Optional.of(roiId);
+            activePartId = Optional.empty();
+        });
+        return roiId;
+    }
+
+    /**
+     * Rotates and uniformly scales one finished ROI about its bounds centre.
+     * If the transformed outline no longer fits the source, the complete shape
+     * is uniformly reduced only as much as needed and translated into bounds.
+     * One call creates at most one undo revision.
+     */
+    public synchronized void transformUniform(
+            final String roiId,
+            final double rotationRadians,
+            final double scale) {
+        if (!Double.isFinite(rotationRadians) || !Double.isFinite(scale)
+                || scale <= 0) {
+            throw new IllegalArgumentException(
+                    "ROI rotation and scale must be finite; scale must be positive");
+        }
+        final ReviewerRoi roi = requireRoi(roiId);
+        if (!roi.finished()) {
+            throw new IllegalStateException(
+                    "Finish every ROI outline before rotating or resizing it");
+        }
+        if (sourceWidth < 2 || sourceHeight < 2) {
+            throw new IllegalStateException(
+                    "The image is too small to rotate or resize an ROI");
+        }
+        final List<Point2D> originalPoints = roi.parts().stream()
+                .flatMap(part -> part.vertices().stream())
+                .map(ReviewerRoiVertex::sourcePoint).toList();
+        if (originalPoints.isEmpty()) {
+            throw new IllegalStateException("The selected ROI has no outline");
+        }
+        final double centreX = (originalPoints.stream()
+                .mapToDouble(Point2D::x).min().orElseThrow()
+                + originalPoints.stream().mapToDouble(Point2D::x)
+                        .max().orElseThrow()) * 0.5;
+        final double centreY = (originalPoints.stream()
+                .mapToDouble(Point2D::y).min().orElseThrow()
+                + originalPoints.stream().mapToDouble(Point2D::y)
+                        .max().orElseThrow()) * 0.5;
+        final double cosine = Math.cos(rotationRadians);
+        final double sine = Math.sin(rotationRadians);
+        final List<Point2D> transformedPoints = originalPoints.stream()
+                .map(point -> transformPoint(point, centreX, centreY,
+                        cosine, sine, scale, 1.0, 0.0, 0.0))
+                .toList();
+        if (transformedPoints.stream().anyMatch(point ->
+                !Double.isFinite(point.x()) || !Double.isFinite(point.y()))) {
+            throw new IllegalArgumentException(
+                    "The ROI transform produced non-finite coordinates");
+        }
+        final double minimumX = transformedPoints.stream()
+                .mapToDouble(Point2D::x).min().orElseThrow();
+        final double maximumX = transformedPoints.stream()
+                .mapToDouble(Point2D::x).max().orElseThrow();
+        final double minimumY = transformedPoints.stream()
+                .mapToDouble(Point2D::y).min().orElseThrow();
+        final double maximumY = transformedPoints.stream()
+                .mapToDouble(Point2D::y).max().orElseThrow();
+        final double availableWidth = sourceWidth - 1.0;
+        final double availableHeight = sourceHeight - 1.0;
+        final double margin = 1e-8;
+        final double fittedScale = Math.min(1.0, Math.min(
+                Math.max(0.0, availableWidth - 2.0 * margin)
+                        / (maximumX - minimumX),
+                Math.max(0.0, availableHeight - 2.0 * margin)
+                        / (maximumY - minimumY)));
+        if (!Double.isFinite(fittedScale) || fittedScale <= 0) {
+            throw new IllegalArgumentException(
+                    "The selected ROI cannot fit inside this source image");
+        }
+        final double fittedMinimumX = centreX
+                + (minimumX - centreX) * fittedScale;
+        final double fittedMaximumX = centreX
+                + (maximumX - centreX) * fittedScale;
+        final double fittedMinimumY = centreY
+                + (minimumY - centreY) * fittedScale;
+        final double fittedMaximumY = centreY
+                + (maximumY - centreY) * fittedScale;
+        final double translateX = fitTranslation(fittedMinimumX,
+                fittedMaximumX, availableWidth, margin);
+        final double translateY = fitTranslation(fittedMinimumY,
+                fittedMaximumY, availableHeight, margin);
+        final List<ReviewerRoiPart> transformedParts = roi.parts().stream()
+                .map(part -> new ReviewerRoiPart(part.id(), part.operation(),
+                        part.vertices().stream().map(vertex -> {
+                            final Point2D rotated = transformPoint(
+                                    vertex.sourcePoint(), centreX, centreY,
+                                    cosine, sine, scale, fittedScale,
+                                    translateX, translateY);
+                            return new ReviewerRoiVertex(vertex.id(),
+                                    requireInsideSource(rotated));
+                        }).toList(), part.finished()))
+                .toList();
+        final ReviewerRoi transformed = roi.withParts(transformedParts);
+        ManualRoiFootprint.rasterize(transformed, sourceWidth, sourceHeight);
+        mutate(() -> replace(transformed));
+    }
+
+    private static Point2D transformPoint(
+            final Point2D point,
+            final double centreX,
+            final double centreY,
+            final double cosine,
+            final double sine,
+            final double requestedScale,
+            final double fittedScale,
+            final double translateX,
+            final double translateY) {
+        final double x = point.x() - centreX;
+        final double y = point.y() - centreY;
+        final double rotatedX = (cosine * x - sine * y) * requestedScale;
+        final double rotatedY = (sine * x + cosine * y) * requestedScale;
+        return new Point2D(centreX + rotatedX * fittedScale + translateX,
+                centreY + rotatedY * fittedScale + translateY);
+    }
+
+    private static double fitTranslation(
+            final double minimum,
+            final double maximum,
+            final double availableExtent,
+            final double margin) {
+        if (minimum < margin) {
+            return margin - minimum;
+        }
+        if (maximum > availableExtent - margin) {
+            return availableExtent - margin - maximum;
+        }
+        return 0.0;
+    }
+
+    /** A complete import request; its points are already in source pixel-centre space. */
+    public record CompletedImport(String name, ReviewerRoiSide side,
+            List<ReviewerRoiPart> parts) {
+        public CompletedImport {
+            name = requireText(name, "ROI name");
+            side = Objects.requireNonNull(side, "side");
+            parts = List.copyOf(parts);
+        }
+    }
+
+    /** Validate a whole import on an isolated editor, then commit one Undo operation. */
+    public synchronized List<String> importCompletedBatch(
+            final List<CompletedImport> requests) {
+        final List<CompletedImport> checked = List.copyOf(requests);
+        if (checked.isEmpty()) {
+            throw new IllegalArgumentException("Choose at least one ROI to import");
+        }
+        final ReviewerRoiSession staged = new ReviewerRoiSession(sectionId,
+                sourceWidth, sourceHeight);
+        staged.rois = rois;
+        staged.activeRoiId = activeRoiId;
+        staged.activePartId = activePartId;
+        staged.idSequence = idSequence;
+        final List<String> imported = new ArrayList<>();
+        for (final CompletedImport request : checked) {
+            imported.add(staged.importCompleted(request.name(), request.side(),
+                    request.parts()));
+        }
+        final EditorState ready = staged.editorState();
+        mutate(() -> {
+            restore(ready);
+            idSequence = staged.idSequence;
+        });
+        return List.copyOf(imported);
+    }
+
     /** Imports one or more completed source-coordinate polygon parts. */
     public synchronized String importCompleted(
             final String requestedName,
@@ -410,6 +702,26 @@ public final class ReviewerRoiSession {
         mutate(() -> replacePart(roi, part, vertices));
     }
 
+    /** Moves selected vertices together as one undoable edit, after validating every target. */
+    public synchronized void translateVertices(final String roiId,
+            final java.util.Set<String> vertexIds, final double dx, final double dy) {
+        final var ids = java.util.Set.copyOf(vertexIds);
+        if (ids.isEmpty() || dx == 0 && dy == 0) return;
+        if (!Double.isFinite(dx) || !Double.isFinite(dy))
+            throw new IllegalArgumentException("ROI translation must be finite");
+        final ReviewerRoi roi = requireRoi(roiId);
+        final var found = new java.util.HashSet<String>();
+        final var parts = roi.parts().stream().map(part -> new ReviewerRoiPart(
+                part.id(), part.operation(), part.vertices().stream().map(vertex -> {
+                    if (!ids.contains(vertex.id())) return vertex;
+                    found.add(vertex.id());
+                    return new ReviewerRoiVertex(vertex.id(), requireInsideSource(new Point2D(
+                            vertex.sourcePoint().x() + dx, vertex.sourcePoint().y() + dy)));
+                }).toList(), part.finished())).toList();
+        if (!found.equals(ids)) throw new IllegalArgumentException("Selected ROI points no longer exist");
+        mutate(() -> replace(roi.withParts(parts)));
+    }
+
     public synchronized void insertAfter(
             final String roiId,
             final String partId,
@@ -484,6 +796,93 @@ public final class ReviewerRoiSession {
         // ADD-minus-SUBTRACT footprint or moved it outside the source.
         ManualRoiFootprint.rasterize(reduced, sourceWidth, sourceHeight);
         mutate(() -> replace(reduced));
+    }
+
+    /** Previews removal of the final-union component under a source point. */
+    public synchronized TrimPreview previewRemovePieceAt(
+            final Point2D sourcePoint) {
+        final ReviewerRoi roi = activeFinishedRoi();
+        final Point2D checked = requireInsideSource(sourcePoint);
+        return trimPreview(roi, ReviewerRoiGeometry.removeAt(roi, checked));
+    }
+
+    /** Previews removal of final-union components identified by selected dots. */
+    public synchronized TrimPreview previewRemovePiecesAtVertices(
+            final java.util.Set<String> selectedVertexIds) {
+        final ReviewerRoi roi = activeFinishedRoi();
+        final java.util.Set<String> ids = java.util.Set.copyOf(
+                Objects.requireNonNull(selectedVertexIds,
+                        "selectedVertexIds"));
+        final java.util.Set<String> found = new java.util.HashSet<>();
+        final List<Point2D> anchors = new ArrayList<>();
+        for (final ReviewerRoiPart part : roi.parts()) {
+            for (final ReviewerRoiVertex vertex : part.vertices()) {
+                if (ids.contains(vertex.id())) {
+                    found.add(vertex.id());
+                    anchors.add(vertex.sourcePoint());
+                }
+            }
+        }
+        if (!found.equals(ids)) {
+            throw new IllegalArgumentException(
+                    "Selected ROI points no longer exist in the active ROI");
+        }
+        return trimPreview(roi,
+                ReviewerRoiGeometry.removeAtVertices(roi, anchors));
+    }
+
+    /** Previews cutting the selected ROI by one closed source-space path. */
+    public synchronized TrimPreview previewCut(
+            final List<Point2D> cutVertices) {
+        final ReviewerRoi roi = activeFinishedRoi();
+        final List<Point2D> checked = List.copyOf(Objects.requireNonNull(
+                cutVertices, "cutVertices"));
+        if (checked.size() < 3) {
+            throw new IllegalArgumentException(
+                    "A cut requires at least three vertices");
+        }
+        checked.forEach(this::requireInsideSource);
+        return trimPreview(roi, ReviewerRoiGeometry.cut(roi, checked),
+                checked);
+    }
+
+    /** Applies one unchanged, non-empty trim preview as a single ROI edit. */
+    public synchronized void applyTrim(final TrimPreview preview) {
+        final TrimPreview checked = Objects.requireNonNull(preview,
+                "preview");
+        if (checked.status() != TrimStatus.READY) {
+            throw new IllegalStateException(checked.status()
+                    == TrimStatus.WOULD_EMPTY_ROI
+                    ? "This trim would erase the entire ROI; use Delete ROI instead"
+                    : "There is no ROI area to remove");
+        }
+        if (checked.baseRevision() != revision
+                || !activeRoiId.equals(Optional.of(checked.roiId()))) {
+            throw new IllegalStateException(
+                    "The ROI changed after this trim preview. Preview it again.");
+        }
+        final ReviewerRoi current = requireRoi(checked.roiId());
+        if (!current.equals(checked.originalRoi())) {
+            throw new IllegalStateException(
+                    "The ROI changed after this trim preview. Preview it again.");
+        }
+        final ReviewerRoi trimmed = ReviewerRoiGeometry.withContours(
+                current, checked.remainingContours(), nextId("trim"));
+        final ManualRoiFootprint beforeMask = ManualRoiFootprint.rasterize(
+                current, sourceWidth, sourceHeight);
+        final ManualRoiFootprint afterMask = ManualRoiFootprint.rasterize(
+                trimmed, sourceWidth, sourceHeight);
+        final ManualRoiFootprint removedMask = footprintOrEmpty(
+                ReviewerRoiGeometry.withContours(current,
+                        flatten(checked.affectedComponents()), nextId("trim-check")));
+        if (!maskEqualsAfterSubtraction(beforeMask, removedMask, afterMask)) {
+            throw new IllegalStateException(
+                    "The trim would change export pixels beyond the reviewed area; ROI was left unchanged");
+        }
+        mutate(() -> {
+            replace(trimmed);
+            activePartId = Optional.empty();
+        });
     }
 
     public synchronized String duplicate(final String roiId) {
@@ -627,6 +1026,124 @@ public final class ReviewerRoiSession {
         rois = state.rois();
         activeRoiId = state.activeRoiId();
         activePartId = state.activePartId();
+    }
+
+    private ReviewerRoi activeFinishedRoi() {
+        final ReviewerRoi roi = activeRoi();
+        if (!roi.finished()) {
+            throw new IllegalStateException(
+                    "Finish the active ROI before trimming it");
+        }
+        return roi;
+    }
+
+    private TrimPreview trimPreview(
+            final ReviewerRoi original,
+            final ReviewerRoiGeometry.TrimGeometry geometry) {
+        return trimPreview(original, geometry, null);
+    }
+
+    private TrimPreview trimPreview(
+            final ReviewerRoi original,
+            final ReviewerRoiGeometry.TrimGeometry geometry,
+            final List<Point2D> cutBoundary) {
+        TrimStatus status = geometry.status();
+        List<TrimContour> remaining = geometry.remainingContours();
+        if (status == TrimStatus.READY) {
+            final ReviewerRoi after = ReviewerRoiGeometry.withContours(
+                    original, remaining,
+                    "trim-preview-after");
+            final ManualRoiFootprint beforeMask = ManualRoiFootprint.rasterize(
+                    original, sourceWidth, sourceHeight);
+            ManualRoiFootprint afterMask = footprintOrEmpty(after);
+            if (afterMask == null) {
+                status = TrimStatus.WOULD_EMPTY_ROI;
+            } else {
+                final List<TrimContour> affected = flatten(
+                        geometry.affectedComponents());
+                final ReviewerRoi removed = ReviewerRoiGeometry.withContours(
+                        original, affected, "trim-preview-removed");
+                final ManualRoiFootprint removedMask = footprintOrEmpty(
+                        removed);
+                if (!maskEqualsAfterSubtraction(beforeMask, removedMask,
+                        afterMask)) {
+                    if (cutBoundary == null) {
+                        throw new IllegalStateException(
+                                "The trim geometry does not preserve the exact ROI export mask");
+                    }
+                    final List<TrimContour> guarded = new ArrayList<>(
+                            remaining);
+                    // The polygon ROI mask includes points on its boundary.
+                    // Reconstructed split contours therefore need an exact
+                    // source-space subtractor to keep cut-edge pixels out.
+                    guarded.add(new TrimContour(RoiPartOperation.SUBTRACT,
+                            cutBoundary));
+                    final ReviewerRoi guardedAfter =
+                            ReviewerRoiGeometry.withContours(original,
+                                    guarded, "trim-preview-guarded");
+                    afterMask = footprintOrEmpty(guardedAfter);
+                    if (afterMask == null) {
+                        status = TrimStatus.WOULD_EMPTY_ROI;
+                    } else if (!maskEqualsAfterSubtraction(beforeMask,
+                            removedMask, afterMask)) {
+                        throw new IllegalStateException(
+                                "The cut cannot preserve the exact ROI export mask");
+                    } else {
+                        remaining = List.copyOf(guarded);
+                    }
+                }
+            }
+        }
+        return new TrimPreview(original.id(), revision, original, status,
+                geometry.affectedComponents(), remaining);
+    }
+
+    private ManualRoiFootprint footprintOrEmpty(final ReviewerRoi roi) {
+        try {
+            return ManualRoiFootprint.rasterize(roi, sourceWidth,
+                    sourceHeight);
+        } catch (final IllegalArgumentException error) {
+            if (error.getMessage() != null
+                    && error.getMessage().startsWith(
+                            "The finished ADD-minus-SUBTRACT ROI is empty:")) {
+                return null;
+            }
+            throw error;
+        }
+    }
+
+    private static List<TrimContour> flatten(
+            final List<List<TrimContour>> components) {
+        return components.stream().flatMap(List::stream).toList();
+    }
+
+    private static boolean maskEqualsAfterSubtraction(
+            final ManualRoiFootprint before,
+            final ManualRoiFootprint removed,
+            final ManualRoiFootprint after) {
+        final ManualRoiFootprint.Bounds beforeBounds = before.bounds();
+        final ManualRoiFootprint.Bounds afterBounds = after.bounds();
+        if (afterBounds.minimumX() < beforeBounds.minimumX()
+                || afterBounds.minimumY() < beforeBounds.minimumY()
+                || afterBounds.maximumXExclusive()
+                        > beforeBounds.maximumXExclusive()
+                || afterBounds.maximumYExclusive()
+                        > beforeBounds.maximumYExclusive()) {
+            return false;
+        }
+        for (int y = beforeBounds.minimumY();
+                y < beforeBounds.maximumYExclusive(); y++) {
+            for (int x = beforeBounds.minimumX();
+                    x < beforeBounds.maximumXExclusive(); x++) {
+                final boolean expected = before.containsSourcePixel(x, y)
+                        && (removed == null
+                                || !removed.containsSourcePixel(x, y));
+                if (expected != after.containsSourcePixel(x, y)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private ReviewerRoi activeRoi() {

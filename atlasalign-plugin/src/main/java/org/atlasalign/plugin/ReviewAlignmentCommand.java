@@ -5,6 +5,8 @@ import org.atlasalign.plugin.setup.RuntimeSettings;
 import ij.ImagePlus;
 import java.awt.GraphicsEnvironment;
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Objects;
@@ -20,6 +22,9 @@ import org.atlasalign.application.AutomaticAlignmentOutcome;
 import org.atlasalign.application.AutomaticPlaneInitialization;
 import org.atlasalign.application.AutomaticEligibilityStatus;
 import org.atlasalign.application.AtlasPlaneTilt;
+import org.atlasalign.application.ManualWarpPrecondition;
+import org.atlasalign.application.ReviewEdit;
+import org.atlasalign.plugin.review.StackedSectionFitting;
 import org.atlasalign.application.AlignmentReviewSession;
 import org.atlasalign.application.AllenCoronalLevel;
 import org.atlasalign.application.AtlasAssetVerification;
@@ -31,24 +36,32 @@ import org.atlasalign.application.DeepSliceInputProvenance;
 import org.atlasalign.application.DeepSlicePlanePrediction;
 import org.atlasalign.application.DeepSlicePlaneProvider;
 import org.atlasalign.application.DeepSliceRuntimeProvenance;
+import org.atlasalign.application.HalfSectionAtlasMatcher;
 import org.atlasalign.application.InitialPlaneEstimator;
 import org.atlasalign.application.InitialPlaneProposal;
 import org.atlasalign.application.InitialPlaneSource;
 import org.atlasalign.application.ManualFallbackReason;
 import org.atlasalign.application.MaskRegistrationEngine;
 import org.atlasalign.application.RegistrationPreview;
+import org.atlasalign.application.RegistrationInput;
 import org.atlasalign.application.ReviewAcceptanceVerification;
 import org.atlasalign.application.ReviewAcceptanceVerifier;
 import org.atlasalign.application.ReviewPreviewDimensions;
 import org.atlasalign.application.SafeImageIntakeService;
 import org.atlasalign.application.SafePreviewResult;
+import org.atlasalign.application.PaleSectionOutline;
+import org.atlasalign.application.PhotographedHalfOutline;
 import org.atlasalign.application.SectionGeometry;
 import org.atlasalign.application.SourceVerificationException;
 import org.atlasalign.application.SyntheticPixelReviewPolicy;
 import org.atlasalign.application.TissueGeometryClassifier;
 import org.atlasalign.application.TissueGeometryResult;
+import org.atlasalign.application.SeparatedTissueSupportRecovery;
 import org.atlasalign.application.TissueSegmentationResult;
+import org.atlasalign.application.TissuePolarity;
 import org.atlasalign.application.TissueSegmenter;
+import org.atlasalign.application.TissueSupportDetectionMethod;
+import org.atlasalign.application.TissueSupportDetector;
 import org.atlasalign.application.VirtualHalfPreparationOutcome;
 import org.atlasalign.application.VirtualHalfPreparationProvenance;
 import org.atlasalign.application.VirtualHalfPreviewBuilder;
@@ -58,8 +71,11 @@ import org.atlasalign.atlas.AtlasCoronalPlaneLoader;
 import org.atlasalign.atlas.AtlasRepository;
 import org.atlasalign.atlas.VerifiedAtlas;
 import org.atlasalign.core.BinaryMask;
+import org.atlasalign.core.CoordinateSpace2D;
+import org.atlasalign.core.SimilarityTransform2D;
 import org.atlasalign.core.SourceImageSnapshot;
 import org.atlasalign.deepslice.AtlasAlignDeepSliceRuntime;
+import org.atlasalign.deepslice.DeepSliceInstallationRepository;
 import org.atlasalign.deepslice.DeepSliceProcessBridge;
 import org.atlasalign.io.imagej.ImagePlusSourceImage;
 import org.atlasalign.io.imagej.ImagePlusSourcePixelReader;
@@ -95,17 +111,22 @@ public final class ReviewAlignmentCommand implements Command {
     static final Duration DEEPSLICE_TIMEOUT = Duration.ofMinutes(30);
     static final double MINIMUM_OBLIQUE_ATLAS_TISSUE_RETENTION = 0.5;
 
-    @Parameter(
-            label = "Source image",
-            callback = "sourceImageChanged")
+    @Parameter(label = "Source image")
     private ImagePlus sourceImage;
 
+    // Intake supplies the current-channel default. This worker keeps explicit
+    // C/Z/T inputs unchanged; callers that omit them retain the C1/Z1/T1 defaults.
     @Parameter(
             label = "Registration channel (1-based)",
-            initializer = "initializeRegistrationChannel",
             min = "1",
             persist = false)
     private int registrationChannel = 1;
+
+    @Parameter(label = "Optical Z (1-based)", min = "1", persist = false)
+    private int registrationSlice = 1;
+
+    @Parameter(label = "Time point (1-based)", min = "1", persist = false)
+    private int registrationFrame = 1;
 
     @Parameter(
             label = "Maximum preview dimension (pixels)",
@@ -114,14 +135,18 @@ public final class ReviewAlignmentCommand implements Command {
 
     @Parameter(
             label = "Fallback Allen coronal level (0-based)",
-            description = "Used only when local DeepSlice is disabled or unavailable; "
+            description = "Used when no automatic starting level is available; "
                     + "axis-0 index, 0..527; not a bregma coordinate",
             min = "0",
             max = "527")
     private int initialCoronalLevel = 264;
 
-    @Parameter(label = "Use verified local DeepSlice", persist = false)
-    private boolean useLocalDeepSlice;
+    @Parameter(label = "Suggest an initial atlas level", persist = false)
+    private boolean useLocalDeepSlice = new RuntimeSettings().suggestInitialLevelByDefault();
+
+    @Parameter(required = false, persist = false,
+            visibility = ItemVisibility.INVISIBLE)
+    private boolean simpleManualRegionMode;
 
     @Parameter(
             label = "Verified local DeepSlice runtime",
@@ -131,7 +156,7 @@ public final class ReviewAlignmentCommand implements Command {
             new RuntimeSettings().paths().deepSliceRuntime().toFile();
 
     @Parameter(
-            label = "DeepSlice temporary work directory",
+            label = "DeepSlice model and work folder",
             style = "directory",
             persist = false)
     private File deepSliceWorkDirectory =
@@ -179,6 +204,18 @@ public final class ReviewAlignmentCommand implements Command {
             visibility = ItemVisibility.INVISIBLE)
     private String manualRoiDraftPath = "";
 
+    /** Explicit new basis; callers save the preceding project before launching. */
+    public static void startNewManualReview(final ImagePlus source, final Path atlas,
+            final RegistrationInput input, final int atlasLevel, final int previewLimit) {
+        final ReviewAlignmentCommand command = new ReviewAlignmentCommand();
+        command.sourceImage = java.util.Objects.requireNonNull(source);
+        command.atlasCacheDirectory = atlas.toFile();
+        command.registrationChannel = input.channel(); command.registrationSlice = input.slice(); command.registrationFrame = input.frame();
+        command.initialCoronalLevel = atlasLevel; command.maximumPreviewDimension = previewLimit;
+        command.log = new org.scijava.log.StderrLogService();
+        command.run();
+    }
+
     @Override
     public void run() {
         if (GraphicsEnvironment.isHeadless()) {
@@ -191,6 +228,8 @@ public final class ReviewAlignmentCommand implements Command {
     }
 
     private void launchReview() {
+        final RegistrationInput registrationInput = new RegistrationInput(
+                registrationChannel, registrationSlice, registrationFrame);
         final Path runtimePath = deepSliceRuntimeDirectory.toPath()
                 .toAbsolutePath().normalize();
         final Path workPath = deepSliceWorkDirectory.toPath()
@@ -199,39 +238,32 @@ public final class ReviewAlignmentCommand implements Command {
                 .ensureAvailable(atlasCacheDirectory.toPath().toAbsolutePath().normalize());
         if (availableAtlas.isEmpty()) return;
         final Path atlasPath = availableAtlas.orElseThrow();
-        new RuntimeSettings().saveDeepSlice(runtimePath, workPath);
+        if (!simpleManualRegionMode) {
+            new RuntimeSettings().saveDeepSlice(runtimePath, workPath);
+        }
         log.info("AtlasAlign requested paths: runtime=" + runtimePath
                 + "; work=" + workPath + "; atlas=" + atlasPath);
         final ReviewLaunch launch;
-        if (useLocalDeepSlice) {
-            try (DeepSliceProcessBridge provider =
-                    AtlasAlignDeepSliceRuntime.open(
-                            runtimePath,
-                            DEEPSLICE_TIMEOUT,
-                            workPath)) {
-                launch = prepareReview(
-                        sourceImage,
-                        registrationChannel,
-                        maximumPreviewDimension,
-                        initialCoronalLevel,
-                        atlasPath,
-                        Optional.of(provider),
-                        true);
-            }
+        if (simpleManualRegionMode) {
+            // The manual route deliberately does not invoke DeepSlice,
+            // segmentation, outline fitting, or the registration optimizer.
+            launch = prepareManualRegionReview(
+                    sourceImage, registrationInput, maximumPreviewDimension,
+                    initialCoronalLevel, atlasPath);
         } else {
-            launch = prepareReview(
-                    sourceImage,
-                    registrationChannel,
-                    maximumPreviewDimension,
-                    initialCoronalLevel,
-                    atlasPath,
-                    Optional.empty(),
-                    false);
+            launch = prepareAutomaticSection(sourceImage, registrationInput, maximumPreviewDimension,
+                    initialCoronalLevel, atlasPath, runtimePath, workPath, useLocalDeepSlice);
         }
         log.info("AtlasAlign verified unchanged source SHA-256: "
                 + launch.safePreview().verifiedSource().pixelSha256());
         log.info("AtlasAlign opened verified atlas: "
                 + launch.verifiedAtlas().cacheDirectory());
+        if (simpleManualRegionMode) {
+            log.info("AtlasAlign manual region placement: no tissue segmentation, automatic plane inference, or image-based registration was run.");
+            log.info("AtlasAlign manual initial plane: Allen axis-0 level "
+                    + initialCoronalLevel
+                    + "; uniform centered atlas-plane placement; no fit score or alignment evidence claimed.");
+        } else {
         final TissueSegmentationResult segmentation =
                 launch.session().state().basis()
                         .segmentation().orElseThrow();
@@ -324,6 +356,7 @@ public final class ReviewAlignmentCommand implements Command {
                 + launch.session().state().basis().proposal()
                         .objectiveMode());
         logProposal(launch, log);
+        }
         final ReviewPreview copiedPreview =
                 ReviewPreview.copyOf(
                         launch.safePreview().preview());
@@ -348,6 +381,7 @@ public final class ReviewAlignmentCommand implements Command {
                         copiedPreview,
                         launch.atlasPlaneSource(),
                         liveVerifier);
+        controller.initializeImageScope(registrationInput);
         final ImagePlusSourcePixelReader sourceReader =
                 new ImagePlusSourcePixelReader(sourceImage);
         final SourceSpaceExportService exportService =
@@ -368,23 +402,31 @@ public final class ReviewAlignmentCommand implements Command {
                     Path.of(manualRoiDraftPath), checkedSectionId(),
                     previewMapping.sourceWidth(),
                     previewMapping.sourceHeight(),
-                    launch.safePreview().verifiedSource().pixelSha256());
+                    launch.safePreview().verifiedSource().pixelSha256(),
+                    registrationInput, controller::exportSelection);
             manualRoiSession = manualRoiStore.loadOrCreate();
-            manualRoiStore.bind(manualRoiSession);
+            if (ManualRoiSessionStore.recordedInput(Path.of(manualRoiDraftPath)).isPresent()) {
+                controller.setExportSelection(ManualRoiSessionStore.recordedExportSelection(
+                        Path.of(manualRoiDraftPath), launch.safePreview().verifiedSource().metadata()));
+            }
+            manualRoiStore.bind(manualRoiSession, controller);
         }
         final Optional<ManualRoiExportService.ParentSourceContext>
                 parentContext = parentSourceContext();
         final ManualRoiExportService manualRoiExportService =
                 new ManualRoiExportService(sourceReader,
                         launch.safePreview().verifiedSource(),
-                        registrationChannel,
-                        Math.max(1, sourceImage.getZ()),
-                        Math.max(1, sourceImage.getT()), parentContext);
+                        registrationInput.channel(),
+                        registrationInput.slice(),
+                        registrationInput.frame(), parentContext);
         SwingUtilities.invokeLater(() -> {
             try {
                 final var frame = SwingReviewWindow.open(
                         sourceImage.getTitle(), controller, exportService,
-                        manualRoiExportService, manualRoiSession);
+                        manualRoiExportService, manualRoiSession,
+                        new org.atlasalign.plugin.project.ReviewProjectContext(sourceImage, atlasPath, parentContext,
+                                Optional.empty(), Optional.empty()),
+                        simpleManualRegionMode);
                 org.atlasalign.plugin.batch.BatchReviewNavigation.attach(
                         sourceImage, frame);
             } catch (final RuntimeException error) {
@@ -407,15 +449,6 @@ public final class ReviewAlignmentCommand implements Command {
                 parentSourceName, parentSourcePixelSha256,
                 parentSourceWidth, parentSourceHeight,
                 sectionSourceOffsetX, sectionSourceOffsetY));
-    }
-
-    private void initializeRegistrationChannel() {
-        registrationChannel =
-                registrationChannelDefault(sourceImage);
-    }
-
-    private void sourceImageChanged() {
-        initializeRegistrationChannel();
     }
 
     static int registrationChannelDefault(
@@ -472,10 +505,13 @@ public final class ReviewAlignmentCommand implements Command {
     static void logProposal(
             final ReviewLaunch launch,
             final LogService targetLog) {
-        logVirtualHalfPreparation(
-                launch.virtualHalfPreparationOutcome(), targetLog);
         final InitialPlaneProposal proposal = launch.session()
                 .state().basis().initialPlaneProposal().orElseThrow();
+        if (proposal.source() == InitialPlaneSource.HALF_SECTION_ATLAS_MATCH) {
+            targetLog.info("AtlasAlign matched one atlas hemisphere to the tissue image. DeepSlice was skipped.");
+        } else {
+            logVirtualHalfPreparation(launch.virtualHalfPreparationOutcome(), targetLog);
+        }
         final AutomaticAlignmentOutcome outcome = AutomaticAlignmentOutcome
                 .from(proposal, launch.virtualHalfPreparationOutcome());
         targetLog.info("AtlasAlign automatic outcome: " + outcome);
@@ -642,6 +678,18 @@ public final class ReviewAlignmentCommand implements Command {
                 "Unknown virtual-half preparation outcome: " + outcome);
     }
 
+    /** Shared intake for the interactive review and the background regional count queue. */
+    static ReviewLaunch prepareAutomaticSection(ImagePlus source, RegistrationInput input,
+            int previewSize, int level, Path atlas, Path runtime, Path work, boolean suggestLevel) {
+        if (suggestLevel && Files.isRegularFile(runtime.resolve(DeepSliceInstallationRepository.MANIFEST_FILENAME),
+                LinkOption.NOFOLLOW_LINKS)) {
+            try (var provider = AtlasAlignDeepSliceRuntime.open(runtime, DEEPSLICE_TIMEOUT, work)) {
+                return prepareReview(source, input, previewSize, level, atlas, Optional.of(provider), true);
+            }
+        }
+        return prepareReview(source, input, previewSize, level, atlas, Optional.empty(), suggestLevel);
+    }
+
     static ReviewLaunch prepareReview(
             final ImagePlus source,
             final int channel,
@@ -677,26 +725,89 @@ public final class ReviewAlignmentCommand implements Command {
             final Path atlasCache,
             final Optional<DeepSlicePlaneProvider> planeProvider,
             final boolean automaticInferenceRequested) {
+        return prepareReview(source, new RegistrationInput(channel,
+                source.getZ(), source.getT()), maximumDimension, initialLevel,
+                atlasCache, planeProvider, automaticInferenceRequested);
+    }
+
+    static ReviewLaunch prepareReview(
+            final ImagePlus source,
+            final RegistrationInput registrationInput,
+            final int maximumDimension,
+            final int initialLevel,
+            final Path atlasCache,
+            final Optional<DeepSlicePlaneProvider> planeProvider,
+            final boolean automaticInferenceRequested) {
         final ImagePlusSourceImage readOnly =
                 new ImagePlusSourceImage(source);
         final SafePreviewResult safe =
                 new SafeImageIntakeService().preparePreview(
-                        readOnly, channel, maximumDimension);
+                        readOnly, registrationInput, maximumDimension);
         final RegistrationPreview preview = safe.preview();
-        final TissueSegmentationResult segmentation =
-                new TissueSegmenter().segment(
-                        preview.mapping().previewWidth(),
-                        preview.mapping().previewHeight(),
-                        preview.pixels());
-        final TissueGeometryResult geometry =
-                new TissueGeometryClassifier().classify(
-                        segmentation.mask());
+        final float[] pixels = preview.pixels();
+        final TissueSegmentationResult stainedTissue = new TissueSegmenter().segment(
+                preview.mapping().previewWidth(), preview.mapping().previewHeight(), pixels);
+        final TissueGeometryClassifier geometryClassifier = new TissueGeometryClassifier();
+        final TissueGeometryResult geometry = geometryClassifier.classify(stainedTissue.mask());
+        final Optional<BinaryMask> paleOutline = automaticInferenceRequested && planeProvider.isPresent()
+                ? PaleSectionOutline.suggest(pixels, stainedTissue, geometry) : Optional.empty();
+        final TissueSegmentationResult segmentation = paleOutline.map(stainedTissue::withPaleSectionOutline)
+                .orElseGet(() -> new SeparatedTissueSupportRecovery().suggest(
+                        preview.mapping().previewWidth(), preview.mapping().previewHeight(),
+                        pixels, stainedTissue, geometry)
+                        .map(recovery -> stainedTissue.withRecoveredSupportMask(recovery.supportMask()))
+                        .orElse(stainedTissue));
+        final TissueGeometryResult initializationGeometry = paleOutline.isPresent()
+                ? geometryClassifier.classify(paleOutline.orElseThrow())
+                : geometryClassifier.classifyAutomaticInitialization(segmentation, geometry);
+        boolean stackedPieces = initializationGeometry.connectedComponentCount() >= 2
+                && geometryClassifier.supportsStackedBilateralLevel(stainedTissue.mask());
+        boolean lateralPieces = geometry.substantialComponentCount() >= 2
+                && geometryClassifier.supportsDisjoinedLateralPieces(segmentation.supportMask());
+        final long atlasOpenStarted = System.nanoTime();
+        final VerifiedAtlas verifiedAtlas = new AtlasRepository().openAllenMouse25um(atlasCache);
+        final VerifiedAtlasPlaneSource atlasPlaneSource = new VerifiedAtlasPlaneSource(verifiedAtlas);
+        final Duration atlasOpenDuration = Duration.ofNanos(System.nanoTime() - atlasOpenStarted);
         final long inferenceStarted = System.nanoTime();
-        final VirtualHalfPreparationOutcome virtualHalfOutcome =
-                new VirtualHalfPreviewBuilder().build(
-                        preview, segmentation.mask(), geometry);
-        final InferencePreparation inferencePreparation =
-                routeVirtualHalfPreparation(
+        // The atlas match is image-based and does not depend on the optional DeepSlice runtime.
+        final Optional<TissueGeometryResult> halfSupportGeometry = halfMatchSupportGeometry(
+                geometryClassifier, geometry, initializationGeometry, segmentation,
+                automaticInferenceRequested, stackedPieces || lateralPieces);
+        final Optional<BinaryMask> lowSignalOutline = halfSupportGeometry
+                .flatMap(support -> new TissueSupportDetector().lowSignalSectionEnvelope(
+                        pixels, segmentation.supportMask()))
+                .filter(outline -> {
+                    final TissueGeometryResult expanded = geometryClassifier.classify(outline);
+                    return allowsHalfMatch(expanded) && expanded.widthToHeightRatio() <= 1.25;
+                });
+        final Optional<HalfSectionAtlasMatcher.Match> lowSignalMatch = lowSignalOutline
+                .flatMap(outline -> atlasPlaneSource.matchHalfSection(pixels, outline));
+        final Optional<HalfSectionAtlasMatcher.Match> halfMatch = lowSignalMatch.or(() -> halfSupportGeometry
+                .flatMap(support -> atlasPlaneSource.matchHalfSection(pixels, segmentation.supportMask(),
+                        concordantImageSide(geometry, support, segmentation))));
+        final Optional<PhotographedHalfOutline> provisionalHalf = halfMatch.isEmpty()
+                ? provisionalHalfOutline(geometryClassifier, geometry, initializationGeometry,
+                        segmentation, automaticInferenceRequested, stackedPieces || lateralPieces)
+                : Optional.empty();
+        final TissueSegmentationResult placementSegmentation = lowSignalMatch.isPresent()
+                ? segmentation.withLowSignalSectionEnvelope(lowSignalOutline.orElseThrow()) : segmentation;
+        final TissueSegmentationResult reviewSegmentation = halfMatch.isPresent()
+                ? placementSegmentation.withHalfAtlasGeometryAudit(geometry.geometry())
+                : provisionalHalf.isPresent() ? placementSegmentation.withProvisionalHalfOutlineAudit()
+                : placementSegmentation;
+        // Use the original photograph for a level suggestion when both pieces are present.
+        // Damaged geometry still excludes automatic tilt and keeps the review caution.
+        boolean originalLevelOnly = automaticInferenceRequested && planeProvider.isPresent()
+                && (stackedPieces || lateralPieces);
+        final VirtualHalfPreparationOutcome virtualHalfOutcome = originalLevelOnly || halfMatch.isPresent()
+                ? new VirtualHalfPreparationOutcome.NotApplicable()
+                : new VirtualHalfPreviewBuilder().build(preview, segmentation.mask(), initializationGeometry);
+        final InferencePreparation inferencePreparation = halfMatch.isPresent()
+                ? new InferencePreparation(
+                        InitialPlaneProposal.halfSectionAtlasMatch(halfMatch.orElseThrow().level()),
+                        SyntheticPixelReviewPolicy.NO_SYNTHETIC_PIXELS,
+                        Optional.empty(), Optional.empty(), virtualHalfOutcome)
+                : routeVirtualHalfPreparation(
                         preview,
                         new AllenCoronalLevel(initialLevel),
                         planeProvider,
@@ -709,44 +820,49 @@ public final class ReviewAlignmentCommand implements Command {
         final Duration inferenceDuration = Duration.ofNanos(
                 System.nanoTime() - inferenceStarted);
         final long atlasLoadStarted = System.nanoTime();
-        final VerifiedAtlas verifiedAtlas =
-                new AtlasRepository().openAllenMouse25um(
-                        atlasCache);
         final ReviewPreviewDimensions previewIdentity =
                 ReviewPreviewDimensions.capture(
                         preview.mapping().previewWidth(),
                         preview.mapping().previewHeight(),
                         preview.pixels());
-        AutomaticAlignmentEligibility eligibility =
+        final SectionGeometry placementGeometry = halfMatch.map(HalfSectionAtlasMatcher.Match::geometry)
+                .or(() -> provisionalHalf.map(outline -> outline.geometry().geometry())).orElse(geometry.geometry());
+        final AutomaticAlignmentEligibility eligibility =
                 AutomaticAlignmentEligibility.evaluate(
                         planeProposal,
-                        geometry.geometry(),
+                        placementGeometry,
                         inferencePreparation.syntheticPixelPolicy(),
                         inferencePreparation.deepSliceInputProvenance(),
                         previewIdentity);
-        final VerifiedAtlasPlaneSource atlasPlaneSource =
-                new VerifiedAtlasPlaneSource(verifiedAtlas);
         final AutomaticAtlasPlaneSelection planeSelection =
                 selectAutomaticAtlasPlane(
                         atlasPlaneSource, planeProposal, eligibility);
-        eligibility = planeSelection.eligibility();
         final AutomaticPlaneInitialization planeInitialization =
                 planeSelection.initialization();
         final AtlasCoronalPlane plane = planeSelection.plane();
-        final BaselineRegistrationProposal baseline =
-                new MaskRegistrationEngine().register(
-                        atlasTissueMask(
-                                plane, geometry.geometry()),
-                        segmentation.mask(),
-                        planeProposal.coronalLevel(),
-                        geometry);
-        final Duration atlasLoadAndRegistrationDuration =
-                Duration.ofNanos(System.nanoTime() - atlasLoadStarted);
+        final MaskRegistrationEngine registration = new MaskRegistrationEngine();
+        final BaselineRegistrationProposal baseline;
+        if (halfMatch.isPresent()) {
+            baseline = halfMatch.orElseThrow().baseline(lowSignalMatch.isPresent()
+                    ? geometryClassifier.classify(reviewSegmentation.supportMask())
+                    : halfSupportGeometry.orElseThrow());
+        } else if (provisionalHalf.isPresent()) {
+            baseline = registration.registerProvisionalHalfOutline(
+                    atlasTissueMask(plane, placementGeometry), reviewSegmentation.supportMask(),
+                    planeProposal.coronalLevel(), provisionalHalf.orElseThrow());
+        } else {
+            baseline = registration.registerInitialSection(
+                    atlasTissueMask(plane, geometry.geometry()), segmentation.mask(),
+                    planeProposal.coronalLevel(), geometry,
+                    initializationGeometry.geometry() == SectionGeometry.FULL
+                            && geometry.geometry() == SectionGeometry.PARTIAL_OR_DAMAGED
+                            ? Optional.of(segmentation.supportMask()) : Optional.empty());
+        }
         final AlignmentReviewBasis basis =
                 new AlignmentReviewBasis(
                         baseline,
                         Optional.of(planeProposal),
-                        Optional.of(segmentation),
+                        Optional.of(reviewSegmentation),
                         safe.verifiedSource(),
                         provenance(verifiedAtlas),
                         inferencePreparation.syntheticPixelPolicy(),
@@ -759,6 +875,14 @@ public final class ReviewAlignmentCommand implements Command {
         final AlignmentReviewSession reviewSession =
                 AlignmentReviewSession.forNewReview(basis);
         ReviewController.requireSafeInitialManualPlacement(reviewSession.state());
+        if (stackedPieces) {
+            var state = reviewSession.state();
+            StackedSectionFitting.suggest(state, plane, atlasPlaneSource)
+                    .ifPresent(fit -> reviewSession.apply(new ReviewEdit.FitStackedSection(
+                            ManualWarpPrecondition.capture(state), fit)));
+        }
+        final Duration atlasLoadAndRegistrationDuration = atlasOpenDuration
+                .plusNanos(System.nanoTime() - atlasLoadStarted);
         return new ReviewLaunch(
                 safe,
                 verifiedAtlas,
@@ -769,6 +893,139 @@ public final class ReviewAlignmentCommand implements Command {
                         inferenceDuration,
                         atlasLoadAndRegistrationDuration),
                 inferencePreparation.virtualHalfPreparationOutcome());
+    }
+
+    static Optional<TissueGeometryResult> halfMatchSupportGeometry(
+            final TissueGeometryClassifier classifier, final TissueGeometryResult primary,
+            final TissueGeometryResult initialization, final TissueSegmentationResult segmentation,
+            final boolean automaticInferenceRequested, final boolean separatePieces) {
+        if (!automaticInferenceRequested || separatePieces || segmentation.polarity() != TissuePolarity.BRIGHT_ON_DARK
+                || !allowsHalfMatch(primary) || !allowsHalfMatch(initialization)) {
+            return Optional.empty();
+        }
+        final TissueGeometryResult support = classifier.classify(segmentation.supportMask());
+        return allowsHalfMatch(support) && support.widthToHeightRatio() <= 1.25
+                ? Optional.of(support) : Optional.empty();
+    }
+
+    static Optional<PhotographedHalfOutline> provisionalHalfOutline(
+            final TissueGeometryClassifier classifier, final TissueGeometryResult primary,
+            final TissueGeometryResult initialization, final TissueSegmentationResult segmentation,
+            final boolean automaticInferenceRequested, final boolean separatePieces) {
+        if (!automaticInferenceRequested || separatePieces || primary.geometry() != SectionGeometry.PARTIAL_OR_DAMAGED
+                || initialization.geometry() != SectionGeometry.PARTIAL_OR_DAMAGED
+                || segmentation.polarity() != TissuePolarity.BRIGHT_ON_DARK
+                || segmentation.supportDetectionMethod() != TissueSupportDetectionMethod.FLUORESCENCE_LOCAL_CONTRAST
+                || segmentation.mask().equals(segmentation.supportMask())
+                || primary.substantialComponentCount() >= 2
+                        && classifier.supportsDisjoinedLateralPieces(segmentation.mask())) {
+            return Optional.empty();
+        }
+        final BinaryMask support = segmentation.supportMask();
+        return PhotographedHalfOutline.detect(support, classifier.classify(support));
+    }
+
+    static Optional<SectionGeometry> concordantImageSide(final TissueGeometryResult primary,
+            final TissueGeometryResult support, final TissueSegmentationResult segmentation) {
+        // The raw stain mask and its second, fluorescence-derived footprint
+        // must each identify the same image half. Reusing one mask twice
+        // supplies no additional evidence.
+        final SectionGeometry side = primary.geometry();
+        return segmentation.supportDetectionMethod() == TissueSupportDetectionMethod.FLUORESCENCE_LOCAL_CONTRAST
+                && !segmentation.mask().equals(segmentation.supportMask())
+                && side == support.geometry()
+                && (side == SectionGeometry.IMAGE_LEFT_HALF || side == SectionGeometry.IMAGE_RIGHT_HALF)
+                ? Optional.of(side) : Optional.empty();
+    }
+
+    private static boolean allowsHalfMatch(final TissueGeometryResult geometry) {
+        return switch (geometry.geometry()) {
+            case IMAGE_LEFT_HALF, IMAGE_RIGHT_HALF, PARTIAL_OR_DAMAGED -> true;
+            case FULL, BILATERAL_REVIEW_REQUIRED, MANUAL_UNCLASSIFIED -> false;
+        };
+    }
+
+    /**
+     * Starts the explicit manual-region path with a verified source and atlas.
+     * It intentionally performs no segmentation, model inference, global
+     * tissue fit, or automatic outline fit.
+     */
+    static ReviewLaunch prepareManualRegionReview(
+            final ImagePlus source,
+            final RegistrationInput registrationInput,
+            final int maximumDimension,
+            final int initialLevel,
+            final Path atlasCache) {
+        final ImagePlusSourceImage readOnly = new ImagePlusSourceImage(source);
+        final SafePreviewResult safe = new SafeImageIntakeService().preparePreview(
+                readOnly, registrationInput, maximumDimension);
+        final RegistrationPreview preview = safe.preview();
+        final long atlasLoadStarted = System.nanoTime();
+        final VerifiedAtlas verifiedAtlas = new AtlasRepository()
+                .openAllenMouse25um(atlasCache);
+        final AllenCoronalLevel level = new AllenCoronalLevel(initialLevel);
+        final VerifiedAtlasPlaneSource atlasPlaneSource =
+                new VerifiedAtlasPlaneSource(verifiedAtlas);
+        final AtlasCoronalPlane plane = atlasPlaneSource.load(
+                new AtlasPlaneRequest(level,
+                        AtlasPlaneTilt.CORONAL, false));
+        final ReviewPreviewDimensions previewDimensions = ReviewPreviewDimensions.capture(
+                preview.mapping().previewWidth(), preview.mapping().previewHeight(),
+                preview.pixels());
+        final TissueGeometryResult unclassified = TissueGeometryResult
+                .manualUnclassified(previewDimensions.width(), previewDimensions.height());
+        final SimilarityTransform2D initialPlacement = centeredManualRegionPlacement(
+                plane.width(), plane.height(), previewDimensions.width(),
+                previewDimensions.height());
+        final BaselineRegistrationProposal proposal = new BaselineRegistrationProposal(
+                level, unclassified, initialPlacement, initialPlacement.asAffine(),
+                org.atlasalign.application.RegistrationObjectiveMode.MANUAL_REGION_PLACEMENT,
+                0, 0);
+        final InitialPlaneProposal initialPlane = InitialPlaneProposal.manualOnly(level);
+        final AutomaticAlignmentEligibility eligibility =
+                new AutomaticAlignmentEligibility(AutomaticEligibilityStatus.MANUAL_REQUIRED,
+                        java.util.List.of("The reviewer chose manual region placement; no automatic atlas plane or image fit was attempted."));
+        final AlignmentReviewBasis basis = new AlignmentReviewBasis(
+                proposal,
+                Optional.of(initialPlane),
+                Optional.empty(),
+                safe.verifiedSource(),
+                provenance(verifiedAtlas),
+                SyntheticPixelReviewPolicy.NO_SYNTHETIC_PIXELS,
+                Optional.empty(),
+                previewDimensions,
+                Optional.empty(),
+                AutomaticPlaneInitialization.from(initialPlane, eligibility));
+        verifySourceUnchanged(source, safe.verifiedSource());
+        final AlignmentReviewSession session = new AlignmentReviewSession(basis);
+        ReviewController.requireSafeInitialManualPlacement(session.state());
+        return new ReviewLaunch(
+                safe, verifiedAtlas, plane, atlasPlaneSource, session,
+                new ReviewPreparationTimings(Duration.ZERO,
+                        Duration.ofNanos(System.nanoTime() - atlasLoadStarted)),
+                new VirtualHalfPreparationOutcome.NotApplicable());
+    }
+
+    /** Starts with an upright, uniform-scale fit of the atlas plane in the preview canvas. */
+    static SimilarityTransform2D centeredManualRegionPlacement(
+            final int atlasWidth,
+            final int atlasHeight,
+            final int previewWidth,
+            final int previewHeight) {
+        if (atlasWidth < 2 || atlasHeight < 2 || previewWidth < 2 || previewHeight < 2) {
+            throw new IllegalArgumentException("Atlas plane and preview dimensions must be at least two pixels");
+        }
+        final double scale = 0.92 * Math.min(
+                (previewWidth - 1.0) / (atlasWidth - 1.0),
+                (previewHeight - 1.0) / (atlasHeight - 1.0));
+        final double translateX = ((previewWidth - 1.0)
+                - scale * (atlasWidth - 1.0)) * 0.5;
+        final double translateY = ((previewHeight - 1.0)
+                - scale * (atlasHeight - 1.0)) * 0.5;
+        return new SimilarityTransform2D(
+                CoordinateSpace2D.ATLAS_PLANE_PIXEL,
+                CoordinateSpace2D.PREVIEW_PIXEL,
+                scale, 0, translateX, translateY);
     }
 
     static void verifySourceUnchanged(
@@ -981,7 +1238,7 @@ public final class ReviewAlignmentCommand implements Command {
                 case IMAGE_LEFT_HALF -> x < plane.width() / 2;
                 case IMAGE_RIGHT_HALF -> x >= plane.width() / 2;
                 case FULL, BILATERAL_REVIEW_REQUIRED,
-                        PARTIAL_OR_DAMAGED -> true;
+                        PARTIAL_OR_DAMAGED, MANUAL_UNCLASSIFIED -> true;
             };
             tissue[index] = annotations[index] != 0
                     && matchingImageSide;
@@ -990,7 +1247,7 @@ public final class ReviewAlignmentCommand implements Command {
                 plane.width(), plane.height(), tissue);
     }
 
-    static AtlasReviewProvenance provenance(
+    public static AtlasReviewProvenance provenance(
             final VerifiedAtlas atlas) {
         return new AtlasReviewProvenance(
                 atlas.manifest().atlasId(),

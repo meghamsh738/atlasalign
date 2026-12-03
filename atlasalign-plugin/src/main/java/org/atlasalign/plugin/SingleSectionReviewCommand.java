@@ -9,6 +9,7 @@ import java.awt.GridLayout;
 import java.io.File;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import javax.swing.ButtonGroup;
 import javax.swing.*;
 import org.scijava.command.Command;
 import org.scijava.command.CommandService;
@@ -58,9 +59,20 @@ public final class SingleSectionReviewCommand implements Command {
         private final int[] ids;
         private final JComboBox<String> source = new JComboBox<>();
         private final JSpinner channel = new JSpinner(new SpinnerNumberModel(1, 1, 1, 1));
+        private final JSpinner slice = new JSpinner(new SpinnerNumberModel(1, 1, 1, 1));
+        private final JSpinner frame = new JSpinner(new SpinnerNumberModel(1, 1, 1, 1));
+        private final JLabel dimensions = new JLabel();
         private final JSpinner preview = new JSpinner(new SpinnerNumberModel(2048, 64, Integer.MAX_VALUE, 256));
         private final JSpinner level = new JSpinner(new SpinnerNumberModel(264, 0, 527, 1));
-        private final JCheckBox deepSlice = new JCheckBox("Suggest an initial level with local DeepSlice", false);
+        private final JLabel levelHelp = new JLabel();
+        private final JRadioButton wholeSection = new JRadioButton(
+                "Align the section to the atlas", true);
+        private final JRadioButton manualRegion = new JRadioButton(
+                "Place an atlas region manually");
+        private final JLabel workflowHelp = new JLabel(" ");
+        private final JCheckBox deepSlice = new JCheckBox("Suggest an initial atlas level",
+                new RuntimeSettings().suggestInitialLevelByDefault());
+        private final JLabel deepSliceHelp = new JLabel();
         private final JTextField atlas = new JTextField(new RuntimeSettings().paths().atlasCache().toString(), 32);
         private final JTextField runtime = new JTextField(new RuntimeSettings().paths().deepSliceRuntime().toString(), 32);
         private final JTextField work = new JTextField(new RuntimeSettings().paths().deepSliceWork().toString(), 32);
@@ -79,19 +91,32 @@ public final class SingleSectionReviewCommand implements Command {
             }
             source.setSelectedIndex(selected);
             fields.add(row("Section image", source));
-            fields.add(row("Tissue channel", channel));
-            fields.add(new JLabel("Channel used to locate tissue (1 = first channel)."));
+            fields.add(dimensions);
+            fields.add(new JLabel("Choose how you want to align this image:"));
+            final ButtonGroup workflow = new ButtonGroup();
+            workflow.add(wholeSection);
+            workflow.add(manualRegion);
+            fields.add(wholeSection);
+            fields.add(manualRegion);
+            fields.add(workflowHelp);
+            fields.add(row("Channel for alignment", channel));
+            channel.setToolTipText("Choose the stain with clear tissue anatomy. You can choose other channels for export later.");
+            fields.add(row("Depth plane (Z)", slice));
+            slice.setToolTipText("One optical plane within this tissue section. This is not the section number on the slide.");
+            fields.add(row("Time point", frame));
+            frame.setToolTipText("Choose one time point from the image; most fixed-tissue images have only one.");
+            fields.add(new JLabel("<html>Alignment uses this channel, depth and time point.<br>Choose the channels to save separately in Export.</html>"));
             fields.add(row("Preview size (pixels)", preview));
             fields.add(new JLabel("Longest preview edge; smaller previews prepare faster."));
             fields.add(row("Initial atlas level (0–527)", level));
-            fields.add(new JLabel("Starting level when DeepSlice is off or unavailable; not a bregma coordinate."));
+            fields.add(levelHelp);
             fields.add(deepSlice);
-            fields.add(new JLabel("Optional local model; its suggestion still needs your review."));
+            fields.add(deepSliceHelp);
             add(fields, BorderLayout.NORTH);
             final JPanel advanced = new JPanel(new GridLayout(0, 1, 0, 5));
             advanced.add(directory("Allen atlas cache", atlas));
             advanced.add(directory("Local DeepSlice runtime", runtime));
-            advanced.add(directory("DeepSlice temporary work", work));
+            advanced.add(directory("DeepSlice model and work folder", work));
             advanced.setVisible(false);
             final JCheckBox setup = new JCheckBox("Advanced: optional directory setup");
             setup.addActionListener(event -> {
@@ -105,7 +130,28 @@ public final class SingleSectionReviewCommand implements Command {
             bottom.add(PluginBranding.creditLabel(), BorderLayout.SOUTH);
             add(bottom, BorderLayout.SOUTH);
             source.addActionListener(event -> updateChannel());
+            wholeSection.addActionListener(event -> updateWorkflowHelp());
+            manualRegion.addActionListener(event -> updateWorkflowHelp());
+            updateWorkflowHelp();
             updateChannel();
+        }
+
+        private void updateWorkflowHelp() {
+            final boolean manual = manualRegion.isSelected();
+            workflowHelp.setText(manual
+                    ? "Manual placement opens the verified atlas and image without DeepSlice or tissue-based auto-fitting."
+                    : "Section alignment suggests a starting atlas plane and placement.");
+            deepSlice.setEnabled(!manual);
+            levelHelp.setText(manual
+                    ? "Atlas plane to open (axis-0 level 0–527, not a bregma coordinate)."
+                    : "Starting level when estimation is off or unavailable.");
+            deepSliceHelp.setText(manual
+                    ? "Automatic level suggestions are skipped for manual region placement."
+                    : "Uses verified local DeepSlice when available. Fluorescence half sections can also match the atlas directly.");
+        }
+
+        boolean manualRegionSelected() {
+            return manualRegion.isSelected();
         }
 
         private void updateChannel() {
@@ -113,6 +159,22 @@ public final class SingleSectionReviewCommand implements Command {
             channel.setModel(new SpinnerNumberModel(
                     ReviewAlignmentCommand.registrationChannelDefault(image), 1,
                     image == null ? 1 : Math.max(1, image.getNChannels()), 1));
+            slice.setModel(new SpinnerNumberModel(image == null ? 1 : image.getZ(), 1,
+                    image == null ? 1 : image.getNSlices(), 1));
+            frame.setModel(new SpinnerNumberModel(image == null ? 1 : image.getT(), 1,
+                    image == null ? 1 : image.getNFrames(), 1));
+            if (image != null) {
+                final var calibration = image.getCalibration();
+                final var scale = new org.atlasalign.core.CalibrationMetadata(
+                        calibration.pixelWidth, calibration.pixelHeight, calibration.pixelDepth,
+                        calibration.frameInterval, calibration.getUnit(), calibration.getTimeUnit());
+                final String axes = org.atlasalign.plugin.analysis.ImageInputSummary.dimensions(
+                        image.getWidth(), image.getHeight(), image.getNChannels(),
+                        image.getNSlices(), image.getNFrames(), image.getBitDepth());
+                dimensions.setText("<html>Image: " + axes + "<br>"
+                        + org.atlasalign.plugin.analysis.ImageInputSummary.physicalScale(scale) + "</html>");
+                dimensions.setToolTipText(org.atlasalign.plugin.analysis.ImageInputSummary.calibrationTooltip(scale));
+            }
         }
 
         private ImagePlus selectedImage() {
@@ -122,6 +184,8 @@ public final class SingleSectionReviewCommand implements Command {
         Map<String, Object> inputs() {
             try {
                 channel.commitEdit();
+                slice.commitEdit();
+                frame.commitEdit();
                 preview.commitEdit();
                 level.commitEdit();
             } catch (java.text.ParseException invalid) {
@@ -130,9 +194,12 @@ public final class SingleSectionReviewCommand implements Command {
             final Map<String, Object> inputs = new LinkedHashMap<>();
             inputs.put("sourceImage", selectedImage());
             inputs.put("registrationChannel", channel.getValue());
+            inputs.put("registrationSlice", slice.getValue());
+            inputs.put("registrationFrame", frame.getValue());
             inputs.put("maximumPreviewDimension", preview.getValue());
             inputs.put("initialCoronalLevel", level.getValue());
-            inputs.put("useLocalDeepSlice", deepSlice.isSelected());
+            inputs.put("simpleManualRegionMode", manualRegion.isSelected());
+            inputs.put("useLocalDeepSlice", !manualRegion.isSelected() && deepSlice.isSelected());
             inputs.put("atlasCacheDirectory", new File(atlas.getText().trim()));
             inputs.put("deepSliceRuntimeDirectory", new File(runtime.getText().trim()));
             inputs.put("deepSliceWorkDirectory", new File(work.getText().trim()));

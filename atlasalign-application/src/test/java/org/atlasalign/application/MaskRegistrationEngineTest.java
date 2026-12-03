@@ -24,6 +24,51 @@ class MaskRegistrationEngineTest {
     private final TissueGeometryClassifier classifier =
             new TissueGeometryClassifier();
 
+    @Test
+    void fullSectionWithUnevenStainRecoversTheKnownTranslation() {
+        final BinaryMask atlas = SyntheticMasks.create(155, 120, (x, y) ->
+                Math.pow((x - 76) / 50.0, 2) + Math.pow((y - 62) / 36.0, 2) < 1
+                        && (Math.abs(x - 76) > 3 || y > 37));
+        final BinaryMask tissue = SyntheticMasks.create(155, 120, (x, y) ->
+                atlas.contains(x - 8, y)
+                        && Math.pow((x - 58) / 9.0, 2) + Math.pow((y - 64) / 15.0, 2) >= 1
+                        && Math.pow((x - 106) / 7.0, 2) + Math.pow((y - 76) / 4.0, 2) >= 1);
+        final var level = new AllenCoronalLevel(264);
+        final var geometry = classifier.classify(tissue);
+        final var result = engine.registerInitialSection(atlas, tissue, level, geometry);
+        assertEquals(RegistrationObjectiveMode.FULL_SECTION_EXTENT_DICE, result.objectiveMode());
+        assertEquals(new Point2D(84, 62), result.affine().apply(new Point2D(76, 62)));
+        assertEquals(new Point2D(58, 77), result.affine().apply(new Point2D(50, 77)));
+        assertTrue(result.affineDice() > engine.register(atlas, tissue, level, geometry).affineDice());
+    }
+
+    @Test
+    void fluorescenceOutlineCanLocateAnIntactSectionWithoutInflatingStainAgreement() {
+        final BinaryMask atlas = SyntheticMasks.create(160, 120, (x, y) ->
+                Math.pow((x - 75) / 50.0, 2) + Math.pow((y - 60) / 30.0, 2) < 1);
+        final BinaryMask outline = SyntheticMasks.create(160, 120, (x, y) -> atlas.contains(x - 8, y));
+        final BinaryMask stain = SyntheticMasks.create(160, 120, (x, y) ->
+                outline.contains(x, y) && x % 20 < 5 && Math.abs(y - 58) < 16);
+        final var geometry = classifier.classify(stain);
+        assertEquals(SectionGeometry.PARTIAL_OR_DAMAGED, geometry.geometry());
+        final var fit = engine.registerInitialSection(atlas, stain, new AllenCoronalLevel(300), geometry,
+                java.util.Optional.of(outline));
+        assertEquals(RegistrationObjectiveMode.PROVISIONAL_TISSUE_OUTLINE, fit.objectiveMode());
+        assertEquals(new Point2D(83, 60), fit.affine().apply(new Point2D(75, 60)));
+        assertEquals(geometry, fit.geometry());
+        assertEquals(MaskWarp.dice(stain, outline), fit.affineDice());
+    }
+
+    @Test
+    void halfSectionKeepsItsVisibleSideFit() {
+        final BinaryMask mask = SyntheticMasks.imageLeftHalf();
+        final var geometry = classifier.classify(mask);
+        assertEquals(SectionGeometry.IMAGE_LEFT_HALF, geometry.geometry());
+        final var level = new AllenCoronalLevel(264);
+        assertEquals(engine.register(mask, mask, level, geometry),
+                engine.registerInitialSection(mask, mask, level, geometry));
+    }
+
     /** CI can retain every correctness assertion without claiming workstation timing evidence. */
     private static void assertInteractiveBudget(final String scenario, final Runnable operation) {
         if (Boolean.parseBoolean(System.getProperty("atlasalign.performanceChecks", "true"))) {

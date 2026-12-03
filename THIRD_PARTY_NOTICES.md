@@ -9,6 +9,13 @@ This license does not relicense external tools, model weights or atlas data.
   that distribution. Cite the tools used in the scientific workflow.
 - **Bio-Formats:** supplied by Fiji, rather than redistributed in the plugin
   bundle. See [Bio-Formats](https://www.openmicroscopy.org/bio-formats/).
+- **JHDF5 / HDF5:** supplied by Fiji, not redistributed in this add-on. The
+  ilastik model preflight uses Fiji's JHDF5 19.04.1 reader and its bundled HDF5
+  API to inspect workflow and export metadata read-only. Follow the notices
+  distributed with the user's Fiji installation.
+- **ilastik:** a separately installed local application; no executable, trained
+  model or ilastik source code is redistributed. Prediction uses its documented
+  headless interface. See [ilastik](https://www.ilastik.org/).
 - **Jackson 2.18.0:** the binary bundle includes core, annotations and databind.
   These upstream JARs retain their embedded license/notice files. Jackson uses
   the Apache License 2.0; see [Jackson](https://github.com/FasterXML/jackson).
@@ -27,3 +34,8 @@ This license does not relicense external tools, model weights or atlas data.
 
 The synthetic demo macro is original project code under MIT. It contains no
 laboratory data. Preserve upstream notices when redistributing binary bundles.
+
+
+## S40 tutorial and interface illustrations
+
+The S40 tissue in the repository front page, tutorial video and the plugin's `help/regions.png` and `help/trimming.png` illustrations comes from Bianca Ambrogina Silva, with Nicolas Chiaruttini / EPFL BioImaging & Optics, *Serial Coronal Sections Of An Adult Mouse Brain — Sample Dataset*, v1 (2021). AtlasAlign adds atlas outlines, interface elements, crops and instructional annotations. [Original dataset](https://zenodo.org/records/4715656) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)

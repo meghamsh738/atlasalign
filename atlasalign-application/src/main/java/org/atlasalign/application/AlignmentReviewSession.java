@@ -18,6 +18,9 @@ public final class AlignmentReviewSession {
             new ArrayList<>();
     private final List<ReviewAuditEvent> auditTrail =
             new ArrayList<>();
+    private List<ReviewAuditSummary> priorAuditHistory = List.of();
+    private final boolean restored;
+    public boolean isRestored() { return restored; }
     private int cursor;
     private long contentRevision;
     private long auditSequence;
@@ -34,8 +37,8 @@ public final class AlignmentReviewSession {
         this(basis, confidenceEvaluator, false);
     }
 
-    /** New manual launches start with an upright rectangular placement.
-     * Automatic proposals and restored sessions retain their recorded geometry.
+    /** New manual launches without a photographed half outline start upright.
+     * Proposals with a starting pose and restored sessions retain their recorded geometry.
      */
     public static AlignmentReviewSession forNewReview(
             final AlignmentReviewBasis basis) {
@@ -47,23 +50,84 @@ public final class AlignmentReviewSession {
             final AlignmentReviewBasis basis,
             final ReviewConfidenceEvaluator confidenceEvaluator,
             final boolean uprightManualStart) {
+        restored = false;
         this.basis = Objects.requireNonNull(basis, "basis");
         this.confidenceEvaluator = Objects.requireNonNull(
                 confidenceEvaluator, "confidenceEvaluator");
         final AlignmentReviewContent proposalContent = basis.initialContent();
-        initialContent = uprightManualStart
+        final boolean unseededManualStart = uprightManualStart
                 && proposalContent.workflowMode() == ReviewWorkflowMode.MANUAL_ONLY
+                && basis.proposal().objectiveMode() != RegistrationObjectiveMode.PROVISIONAL_HALF_OUTLINE;
+        AlignmentReviewContent startingContent = unseededManualStart
                 ? new ReviewEdit.MakeAtlasUpright().apply(proposalContent, basis)
                 : proposalContent;
+        boolean separateHemispheres = uprightManualStart && basis.proposal().geometry().substantialComponentCount() >= 2
+                && basis.segmentation().map(tissue -> new TissueGeometryClassifier()
+                        .supportsDisjoinedLateralPieces(tissue.supportMask())).orElse(false);
+        if (separateHemispheres) {
+            if (!startingContent.workflowMode().permitsManualEdits()) {
+                startingContent = new ReviewEdit.EnterManualRefinement().apply(startingContent, basis);
+            }
+            startingContent = new ReviewEdit.SetReviewSectionMode(ReviewSectionMode.DISJOINED)
+                    .apply(startingContent, basis);
+        }
+        boolean fitOnEntry = separateHemispheres || unseededManualStart;
+        initialContent = fitOnEntry ? startingContent.withSetupPlacementMode(SetupPlacementMode.AUTOMATIC)
+                : startingContent;
         adjustedInitialPlacement = !initialContent.equals(proposalContent);
         new AlignmentReviewState(basis, initialContent, 0);
         timeline.add(initialContent);
         if (adjustedInitialPlacement) {
-            audit(ReviewOperation.MAKE_ATLAS_UPRIGHT,
-                    "Initialize upright rectangular manual placement; automatic proposal retained in basis",
-                    proposalContent, initialContent);
+            if (separateHemispheres) {
+                audit(ReviewOperation.SET_REVIEW_SECTION_MODE,
+                        "Two separated lateral tissue pieces detected. Use independent atlas placements",
+                        proposalContent, initialContent);
+            } else {
+                audit(ReviewOperation.MAKE_ATLAS_UPRIGHT,
+                        "Initialize upright rectangular manual placement; automatic proposal retained in basis",
+                        proposalContent, initialContent);
+            }
         }
     }
+
+    /** Restores stored geometry directly; prior acceptance never authorizes a reopened review. */
+    public static AlignmentReviewSession restore(final AlignmentReviewCheckpoint saved,
+            final ReviewAcceptanceVerification currentIdentities) {
+        Objects.requireNonNull(saved, "saved");
+        Objects.requireNonNull(currentIdentities, "currentIdentities");
+        if (!saved.basis().sourceSnapshot().equals(currentIdentities.currentSourceSnapshot())) {
+            throw new SourceVerificationException("Saved project source pixels or metadata do not match");
+        }
+        if (!saved.basis().atlas().equals(currentIdentities.currentAtlas())) {
+            throw new IllegalArgumentException("Saved project atlas identity does not match the verified cache");
+        }
+        return new AlignmentReviewSession(saved);
+    }
+
+    private AlignmentReviewSession(final AlignmentReviewCheckpoint saved) {
+        restored = true;
+        basis = saved.basis();
+        confidenceEvaluator = new ReviewConfidenceEvaluator();
+        initialContent = saved.initialContent();
+        adjustedInitialPlacement = saved.adjustedInitialPlacement();
+        timeline.add(saved.content());
+        contentRevision = saved.contentRevision();
+        priorAuditHistory = saved.auditHistory();
+        auditSequence = priorAuditHistory.isEmpty() ? 0
+                : priorAuditHistory.get(priorAuditHistory.size() - 1).sequence();
+        audit(ReviewOperation.REOPEN_PROJECT,
+                "Reopen exact saved geometry; renewed atlas acceptance is required",
+                saved.content(), saved.content());
+    }
+
+    public synchronized AlignmentReviewCheckpoint checkpoint() {
+        final List<ReviewAuditSummary> history = new ArrayList<>(priorAuditHistory);
+        auditTrail.stream().map(ReviewAuditSummary::from).forEach(history::add);
+        return new AlignmentReviewCheckpoint(basis, initialContent, timeline.get(cursor),
+                adjustedInitialPlacement, contentRevision, history);
+    }
+
+    public List<ReviewAuditSummary> priorAuditHistory() { return priorAuditHistory; }
 
     public synchronized AlignmentReviewState state() {
         return new AlignmentReviewState(
@@ -115,8 +179,11 @@ public final class AlignmentReviewSession {
             throw new IllegalStateException(
                     "Choose Refine manually before changing the automatic proposal");
         }
-        final AlignmentReviewContent after =
-                edit.apply(before, basis);
+        AlignmentReviewContent after = edit.apply(before, basis);
+        if (before.setupPlacementMode() == SetupPlacementMode.AUTOMATIC
+                && suspendsSetupAutomation(edit.operation())) {
+            after = after.withSetupPlacementMode(SetupPlacementMode.MANUAL);
+        }
         if (after.equals(before)) {
             throw new IllegalArgumentException(
                     "Review edit did not change the current content");
@@ -135,6 +202,16 @@ public final class AlignmentReviewSession {
                 edit.description(),
                 before,
                 after);
+    }
+
+    private static boolean suspendsSetupAutomation(final ReviewOperation operation) {
+        return switch (operation) {
+            case TRANSLATE, ROTATE, SCALE, MAKE_ATLAS_UPRIGHT,
+                    SET_MANUAL_SIDE_PLACEMENT, APPLY_ASSISTED_BOUNDARY_FIT,
+                    FIT_ACTIVE_LANDMARKS, FIT_ACTIVE_LANDMARKS_AFFINE,
+                    APPLY_GUIDED_MANUAL_CANDIDATE, APPLY_GUIDED_MANUAL_STARTING_PLANE -> true;
+            default -> false;
+        };
     }
 
     /** Records selection of a guided-manual candidate already at this plane. */
@@ -158,6 +235,7 @@ public final class AlignmentReviewSession {
     private static boolean permittedDuringAutomaticReview(
             final ReviewEdit edit) {
         return edit instanceof ReviewEdit.EnterManualRefinement
+                || edit instanceof ReviewEdit.FitStackedSection
                 || edit instanceof ReviewEdit.SetAtlasOrientation
                 || edit instanceof ReviewEdit.SetObservedHemisphere;
     }

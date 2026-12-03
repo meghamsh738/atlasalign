@@ -1,7 +1,6 @@
 package org.atlasalign.plugin;
 
 import org.atlasalign.plugin.ui.PluginBranding;
-import org.atlasalign.plugin.setup.AtlasSetupDialog;
 import org.atlasalign.plugin.setup.RuntimeSettings;
 import ij.ImagePlus;
 import ij.WindowManager;
@@ -20,6 +19,8 @@ import org.atlasalign.plugin.batch.BatchInputFactory;
 import org.atlasalign.plugin.batch.BatchLaunchSettings;
 import org.atlasalign.plugin.batch.BatchProjectSession;
 import org.atlasalign.plugin.batch.BatchReviewItem;
+import org.atlasalign.plugin.batch.BatchSourceContext;
+import org.atlasalign.plugin.batch.SlideSuggestionRules;
 import org.atlasalign.plugin.batch.WholeSlideBatchWindow;
 import org.scijava.command.Command;
 import org.scijava.command.CommandService;
@@ -37,6 +38,7 @@ public final class BatchReviewCommand implements Command {
     @Parameter(visibility = org.scijava.ItemVisibility.MESSAGE, persist = false)
     private String authorCredit = PluginBranding.CREDIT;
 
+    static final String DETECT_SECTIONS = "Find sections in current whole slide";
     static final String MARKED_SECTIONS =
             "ROI Manager markers in current whole slide";
     static final String OPEN_IMAGES = "Each open Fiji image";
@@ -45,10 +47,9 @@ public final class BatchReviewCommand implements Command {
     private ImagePlus sourceImage;
 
     @Parameter(label = "Batch source", choices = {
-        "ROI Manager markers in current whole slide",
-        "Each open Fiji image"
+        DETECT_SECTIONS, MARKED_SECTIONS, OPEN_IMAGES
     })
-    private String sourceMode = MARKED_SECTIONS;
+    private String sourceMode = DETECT_SECTIONS;
 
     @Parameter(label = "Import selected ROI Manager markers only",
             description = "Off: import every marker, even if one is highlighted. "
@@ -58,29 +59,31 @@ public final class BatchReviewCommand implements Command {
     @Parameter(label = "Project folder", style = "directory")
     private File projectFolder;
 
-    @Parameter(label = "Registration channel (1-based)", min = "1")
+    @Parameter(label = "Channel for alignment (1 = first channel)", min = "1",
+            description = "Use the stain with clear tissue anatomy. Export channels are chosen separately.")
     private int registrationChannel = 1;
 
-    @Parameter(label = "Maximum preview dimension", min = "64")
+    @Parameter(label = "Preview longest edge (pixels)", min = "64",
+            description = "Smaller previews prepare faster. Original image pixels stay unchanged.")
     private int maximumPreviewDimension = 2_048;
 
-    @Parameter(label = "First section Allen AP level (0-based)",
+    @Parameter(label = "Starting atlas slice for the first section (0–527)",
             min = "0", max = "527")
     private int firstCoronalLevel = 264;
 
-    @Parameter(label = "AP-level step between queued sections",
+    @Parameter(label = "Atlas-slice step between sections (0 = same start)",
             min = "-527", max = "527")
     private int coronalLevelStep;
 
-    @Parameter(label = "Run DeepSlice separately for every section")
-    private boolean useLocalDeepSlice;
+    @Parameter(label = "Run DeepSlice separately for every section", persist = false)
+    private boolean useLocalDeepSlice = new RuntimeSettings().suggestInitialLevelByDefault();
 
     @Parameter(label = "Verified local DeepSlice runtime",
             style = "directory", persist = false)
     private File deepSliceRuntimeDirectory =
             new RuntimeSettings().paths().deepSliceRuntime().toFile();
 
-    @Parameter(label = "DeepSlice temporary work directory",
+    @Parameter(label = "DeepSlice model and work folder",
             style = "directory", persist = false)
     private File deepSliceWorkDirectory =
             new RuntimeSettings().paths().deepSliceWork().toFile();
@@ -108,16 +111,27 @@ public final class BatchReviewCommand implements Command {
 
     private void prepareBatch() {
         try {
-            final java.util.Optional<Path> availableAtlas = AtlasSetupDialog
-                    .ensureAvailable(atlasCacheDirectory.toPath());
-            if (availableAtlas.isEmpty()) return;
-            atlasCacheDirectory = availableAtlas.orElseThrow().toFile();
             new RuntimeSettings().saveDeepSlice(
                     deepSliceRuntimeDirectory.toPath(), deepSliceWorkDirectory.toPath());
-            final List<BatchReviewItem> items = createItems();
-            final Path directory = projectDirectory(items);
-            final BatchProjectSession project = new BatchProjectSession(
-                    directory.getFileName().toString(), directory, items);
+            final BatchInputFactory factory = new BatchInputFactory();
+            if (!OPEN_IMAGES.equals(sourceMode) && sourceImage == null) {
+                throw new IllegalArgumentException(
+                        "Choose the open whole-slide image containing the section markers");
+            }
+            final BatchSourceContext wholeSlide = OPEN_IMAGES.equals(sourceMode)
+                    ? null : factory.wholeSlideSource(sourceImage);
+            final List<BatchReviewItem> items = createItems(factory);
+            final Path directory = projectDirectory(items, wholeSlide);
+            final BatchProjectSession project = wholeSlide == null
+                    ? new BatchProjectSession(directory.getFileName().toString(),
+                            directory, items)
+                    : new BatchProjectSession(directory.getFileName().toString(),
+                            directory, items, List.of(wholeSlide));
+            if (wholeSlide != null) {
+                project.setSuggestionRules(wholeSlide.id(),
+                        SlideSuggestionRules.defaults(Math.min(registrationChannel,
+                                wholeSlide.source().getNChannels())));
+            }
             final BatchLaunchSettings settings = new BatchLaunchSettings(
                     registrationChannel, maximumPreviewDimension,
                     useLocalDeepSlice, deepSliceRuntimeDirectory,
@@ -126,7 +140,7 @@ public final class BatchReviewCommand implements Command {
                     + "; queued items=" + items.size()
                     + "; source mode=" + sourceMode);
             SwingUtilities.invokeLater(() -> WholeSlideBatchWindow.open(
-                    project, settings, commandService));
+                    project, settings, commandService, DETECT_SECTIONS.equals(sourceMode)));
         } catch (final RuntimeException error) {
             final String message = rootMessage(error);
             log.error("AtlasAlign batch queue was not created: " + message,
@@ -137,8 +151,8 @@ public final class BatchReviewCommand implements Command {
         }
     }
 
-    private List<BatchReviewItem> createItems() {
-        final BatchInputFactory factory = new BatchInputFactory();
+    private List<BatchReviewItem> createItems(
+            final BatchInputFactory factory) {
         if (OPEN_IMAGES.equals(sourceMode)) {
             final int[] imageIds = WindowManager.getIDList();
             final List<ImagePlus> open = imageIds == null ? List.of()
@@ -151,15 +165,43 @@ public final class BatchReviewCommand implements Command {
             throw new IllegalArgumentException(
                     "Choose the open whole-slide image containing the section markers");
         }
+        if (DETECT_SECTIONS.equals(sourceMode)) return List.of();
         final RoiManager manager = RoiManager.getInstance2();
         if (manager == null) {
-            throw new IllegalArgumentException(
-                    "Open Fiji ROI Manager and add one area ROI around each tissue section first");
+            return markedItems(factory, sourceImage, new Roi[0], new int[0],
+                    selectedMarkersOnly, firstCoronalLevel, coronalLevelStep);
         }
-        final List<Roi> markers = selectMarkers(manager.getRoisAsArray(),
-                manager.getSelectedIndexes(), selectedMarkersOnly);
-        return factory.markedSections(sourceImage, markers,
+        return markedItems(factory, sourceImage, manager.getRoisAsArray(),
+                manager.getSelectedIndexes(), selectedMarkersOnly,
                 firstCoronalLevel, coronalLevelStep);
+    }
+
+    static List<BatchReviewItem> markedItems(
+            final BatchInputFactory factory,
+            final ImagePlus source,
+            final Roi[] availableMarkers,
+            final int[] selectedIndexes,
+            final boolean selectedOnly,
+            final int firstLevel,
+            final int levelStep) {
+        final Roi[] markersArray = availableMarkers == null
+                ? new Roi[0] : availableMarkers;
+        if (markersArray.length == 0 && selectedOnly) {
+            throw new IllegalArgumentException(
+                    "Open ROI Manager and select the markers to import, or turn off the selected-markers-only option to start with an empty slide project.");
+        }
+        final List<Roi> markers = selectMarkers(markersArray,
+                selectedIndexes == null ? new int[0] : selectedIndexes,
+                selectedOnly);
+        if (markers.isEmpty()) return List.of();
+        try {
+            return factory.markedSections(source, markers,
+                    firstLevel, levelStep);
+        } catch (final IllegalArgumentException invalid) {
+            if ("ROI Manager contains no usable area markers".equals(
+                    invalid.getMessage())) return List.of();
+            throw invalid;
+        }
     }
 
     static List<Roi> selectMarkers(
@@ -183,7 +225,9 @@ public final class BatchReviewCommand implements Command {
         }).toList();
     }
 
-    private Path projectDirectory(final List<BatchReviewItem> items) {
+    private Path projectDirectory(
+            final List<BatchReviewItem> items,
+            final BatchSourceContext wholeSlide) {
         if (projectFolder == null) {
             throw new IllegalArgumentException(
                     "Choose a folder for the autosaved batch project");
@@ -194,7 +238,9 @@ public final class BatchReviewCommand implements Command {
             throw new IllegalArgumentException(
                     "The batch project folder must exist and be writable");
         }
-        final String base = safeToken(items.get(0).section().sourceName())
+        final String sourceName = wholeSlide == null
+                ? items.get(0).section().sourceName() : wholeSlide.sourceName();
+        final String base = safeToken(sourceName)
                 + "__atlasalign_batch";
         Path candidate = parent.resolve(base);
         for (int suffix = 2; Files.exists(candidate); suffix++) {

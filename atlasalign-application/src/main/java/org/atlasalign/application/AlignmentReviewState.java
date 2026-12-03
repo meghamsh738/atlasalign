@@ -31,8 +31,13 @@ public record AlignmentReviewState(
         }
         requireLateralityConsistency(basis, content);
         requireAnatomicalHandleSideConsistency(basis, content);
-        requirePlausible(preOutlineTransform(basis, content));
-        requirePlausible(content.postOutlinePreviewAdjustment());
+        if (content.setupPlacementMode().flexibleAffine()) {
+            preOutlineTransform(basis, content).inverse();
+            content.postOutlinePreviewAdjustment().inverse();
+        } else {
+            requirePlausible(preOutlineTransform(basis, content));
+            requirePlausible(content.postOutlinePreviewAdjustment());
+        }
         requireOutlineWarpConsistency(basis, content);
         requireManualSidePlacementAxes(basis, content);
         requireHemisphereWarpConsistency(basis, content);
@@ -139,10 +144,7 @@ public record AlignmentReviewState(
         final List<Point2D> globallyMapped = checked.stream()
                 .map(preOutlineAtlasToPreview()::apply).toList();
         final List<Point2D> outlined = content.outlineWarp()
-                .map(warp -> warp instanceof BoundaryAuthoritativeTransform2D
-                        ? ((BoundaryAuthoritativeTransform2D) warp)
-                                .mapPath(globallyMapped, closed)
-                        : globallyMapped.stream().map(warp::apply).toList())
+                .map(warp -> warp.mapPath(globallyMapped, closed))
                 .orElse(globallyMapped);
         final List<Point2D> postOutline = outlined.stream()
                 .map(content.postOutlinePreviewAdjustment()::apply).toList();
@@ -171,10 +173,7 @@ public record AlignmentReviewState(
         final List<Point2D> globallyMapped = checked.stream()
                 .map(preOutlineAtlasToPreview()::apply).toList();
         final List<Point2D> outlined = content.outlineWarp()
-                .map(warp -> warp instanceof BoundaryAuthoritativeTransform2D
-                        ? ((BoundaryAuthoritativeTransform2D) warp)
-                                .mapPath(globallyMapped, closed)
-                        : globallyMapped.stream().map(warp::apply).toList())
+                .map(warp -> warp.mapPath(globallyMapped, closed))
                 .orElse(globallyMapped);
         final List<Point2D> postOutline = outlined.stream()
                 .map(content.postOutlinePreviewAdjustment()::apply).toList();
@@ -250,13 +249,12 @@ public record AlignmentReviewState(
         if (content.halfAtlasCoverage().includesOppositeRemnant()) {
             return true;
         }
-        final ManualHemisphereWarp2D.AtlasSide visible = switch (
-                content.observedHemisphere()) {
-            case LEFT -> ManualHemisphereWarp2D.AtlasSide.LEFT;
-            case RIGHT -> ManualHemisphereWarp2D.AtlasSide.RIGHT;
-            case BOTH, UNSURE -> throw new IllegalStateException(
-                    "Half preview requires confirmed visible laterality");
-        };
+        final ManualHemisphereWarp2D.AtlasSide visible =
+                HalfFitSideSuggestion.atlasSideFor(
+                        basis.proposal().geometry().geometry(),
+                        content.orientation(), content.observedHemisphere())
+                        .orElseThrow(() -> new IllegalStateException(
+                                "Half preview needs a visible side supported by the image geometry or an explicit laterality choice"));
         return side.orElseThrow() == visible;
     }
 
@@ -453,7 +451,8 @@ public record AlignmentReviewState(
             final AlignmentReviewBasis basis,
             final AlignmentReviewContent content) {
         if (content.reviewSectionMode() != ReviewSectionMode.DISJOINED
-                || content.manualSidePlacement().isIdentity()) {
+                || content.manualSidePlacement().isIdentity()
+                || content.setupPlacementMode().flexibleAffine()) {
             return;
         }
         if (content.outlineWarp().isPresent()) {
@@ -717,10 +716,14 @@ public record AlignmentReviewState(
                 bilateralGeometry
                 && content.observedHemisphere()
                 != ObservedAnatomicalHemisphere.BOTH;
-        final boolean nonFullClaimsBoth =
-                !bilateralGeometry
-                && content.observedHemisphere()
-                == ObservedAnatomicalHemisphere.BOTH;
+        // A posterior section may contain two bilateral fragments even when the
+        // original whole-section classifier correctly reports damaged tissue.
+        final boolean nonFullClaimsBoth = !bilateralGeometry
+                && content.observedHemisphere() == ObservedAnatomicalHemisphere.BOTH
+                && !(geometry == SectionGeometry.PARTIAL_OR_DAMAGED
+                        && (content.hasStackedPieceFit() || basis.segmentation().map(tissue ->
+                                new TissueGeometryClassifier().supportsStackedBilateralLevel(tissue.mask()))
+                                .orElse(false)));
         final boolean unconfirmedHalfClaimsLaterality =
                 (geometry == SectionGeometry.IMAGE_LEFT_HALF
                 || geometry == SectionGeometry.IMAGE_RIGHT_HALF)
@@ -793,7 +796,13 @@ public record AlignmentReviewState(
         if (content.outlineWarp().isEmpty()) {
             return;
         }
-        if (basis.proposal().geometry().geometry() != SectionGeometry.FULL
+        if (content.hasStackedPieceFit()) {
+            if (content.reviewSectionMode() != ReviewSectionMode.FULL || !content.orientation().confirmed()
+                    || content.observedHemisphere() != ObservedAnatomicalHemisphere.BOTH
+                    || content.reviewedTissueSupport().isEmpty()) {
+                throw new IllegalArgumentException("A stacked fit needs two tissue pieces in an oriented bilateral view");
+            }
+        } else if (basis.proposal().geometry().geometry() != SectionGeometry.FULL
                 || content.observedHemisphere()
                 != ObservedAnatomicalHemisphere.BOTH
                 || !content.orientation().confirmed()

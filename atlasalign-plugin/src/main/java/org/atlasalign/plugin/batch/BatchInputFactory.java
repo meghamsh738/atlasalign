@@ -17,6 +17,13 @@ import org.atlasalign.io.imagej.ImagePlusSourceImage;
 /** Deterministic conversion of Fiji inputs into a verified review queue. */
 public final class BatchInputFactory {
 
+    /** Captures a whole-slide source even when it has no accepted markers yet. */
+    public BatchSourceContext wholeSlideSource(final ImagePlus source) {
+        final ImagePlus checked = requireSupported(source);
+        return BatchSourceContext.from(checked,
+                new ImagePlusSourceImage(checked).snapshot());
+    }
+
     public List<BatchReviewItem> markedSections(
             final ImagePlus source,
             final List<Roi> markers,

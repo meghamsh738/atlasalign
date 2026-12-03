@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import org.atlasalign.application.AtlasOrientation;
@@ -21,6 +22,47 @@ class ManualHemisphereWarpMeshTest {
             new Point2D(200, 50), new Point2D(300, 100),
             new Point2D(300, 200), new Point2D(200, 250),
             new Point2D(100, 200), new Point2D(100, 100));
+
+    @Test
+    void reducedLegalizationRejectsScaleSizedRoundoffButKeepsClearFlips()
+            throws Exception {
+        final Method reducedPredicate =
+                ManualHemisphereWarp2D.class.getDeclaredMethod(
+                        "insideCircumcircleForReducedDomain",
+                        Point2D.class, Point2D.class, Point2D.class,
+                        Point2D.class);
+        reducedPredicate.setAccessible(true);
+        final Method genericPredicate =
+                ManualHemisphereWarp2D.class.getDeclaredMethod(
+                        "insideCircumcircle", Point2D.class, Point2D.class,
+                        Point2D.class, Point2D.class);
+        genericPredicate.setAccessible(true);
+
+        final Point2D a = new Point2D(0, 0);
+        final Point2D b = new Point2D(10_000, 0);
+        final Point2D c = new Point2D(0, 10_000);
+        final Point2D nearlyCocircularInside = new Point2D(
+                10_000, 10_000 - 1e-10);
+        assertTrue((boolean) genericPredicate.invoke(null, a, b, c,
+                nearlyCocircularInside),
+                "the fixture must reproduce the old near-cocircular flip");
+        assertFalse((boolean) reducedPredicate.invoke(null, a, b, c,
+                nearlyCocircularInside),
+                "roundoff-sized in-circle residuals must not flip reduced mesh edges");
+        assertFalse((boolean) reducedPredicate.invoke(null, a, b, c,
+                new Point2D(10_000, 10_000)),
+                "a cocircular point must not trigger an edge flip");
+        assertTrue((boolean) reducedPredicate.invoke(null, a, b, c,
+                new Point2D(5_000, 4_000)),
+                "a clearly interior point must still request an edge flip");
+
+        final Point2D smallB = new Point2D(0.01, 0);
+        final Point2D smallC = new Point2D(0, 0.01);
+        assertFalse((boolean) reducedPredicate.invoke(null,
+                new Point2D(0, 0), smallB, smallC,
+                new Point2D(0.005, 0.004)),
+                "the existing absolute tolerance floor must remain active at small scale");
+    }
 
     @Test
     void boundarySeamAndOppositeSideRemainExactIdentity() {

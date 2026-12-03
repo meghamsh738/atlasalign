@@ -60,7 +60,14 @@ final class ReviewPluginFixtures {
 
     static AlignmentReviewBasis scaledAtlasBasisWithMask(
             final BinaryMask mask) {
-        final AlignmentReviewBasis base = scaledAtlasBasis();
+        return scaledAtlasBasisWithMask(SectionGeometry.FULL, mask);
+    }
+
+    static AlignmentReviewBasis scaledAtlasBasisWithMask(
+            final SectionGeometry geometry,
+            final BinaryMask mask) {
+        final AlignmentReviewBasis base = basis(
+                sourceSnapshot(), geometry, 0.2);
         final var template = segmentedScaledAtlasBasis().segmentation()
                 .orElseThrow();
         final var segmentation = new TissueSegmentationResult(

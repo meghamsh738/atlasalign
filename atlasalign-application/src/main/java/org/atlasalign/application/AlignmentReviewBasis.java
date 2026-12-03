@@ -155,12 +155,15 @@ public record AlignmentReviewBasis(
         return new AlignmentReviewContent(
                 proposal.coronalLevel(),
                 automaticPlaneInitialization.appliedTilt(),
-                initialPlaneProposal.isPresent()
-                        && initialPlaneProposal.orElseThrow().source()
-                        == InitialPlaneSource.LOCAL_DEEPSLICE
+                initialPlaneProposal.map(InitialPlaneProposal::source)
+                        .filter(source -> source == InitialPlaneSource.LOCAL_DEEPSLICE
+                                || source == InitialPlaneSource.HALF_SECTION_ATLAS_MATCH)
+                        .isPresent()
                         ? ReviewWorkflowMode.AUTOMATIC_REVIEW
                         : ReviewWorkflowMode.MANUAL_ONLY,
-                AtlasOrientation.CONFIRMED_ATLAS_LEFT_TO_IMAGE_LEFT,
+                geometry == SectionGeometry.MANUAL_UNCLASSIFIED
+                        ? AtlasOrientation.UNCONFIRMED_PROVISIONAL_DIRECT
+                        : AtlasOrientation.CONFIRMED_ATLAS_LEFT_TO_IMAGE_LEFT,
                 isBilateral(geometry)
                         ? ObservedAnatomicalHemisphere.BOTH
                         : ObservedAnatomicalHemisphere.UNSURE,

@@ -1,6 +1,9 @@
 package org.atlasalign.application.roi;
 
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 import java.util.List;
 import java.util.Objects;
 
@@ -125,6 +128,77 @@ public final class ManualRoiFootprint {
         }
     }
 
+    /** Rasterize an analysis crop using the same integer pixel centres and inclusive edges as containsSourcePixel. */
+    public static BitSet rasterizeWindow(ReviewerRoi roi, int sourceWidth, int sourceHeight,
+            org.atlasalign.application.export.SourcePixelReader.Bounds window, BooleanSupplier cancelled) {
+        if (!roi.finished()) throw new IllegalArgumentException("Finish every polygon before measuring");
+        BitSet result = new BitSet(window.pixelCount());
+        for (RoiPartOperation operation : List.of(RoiPartOperation.ADD, RoiPartOperation.SUBTRACT)) {
+            for (ReviewerRoiPart part : roi.parts()) {
+                if (part.operation() != operation) continue;
+                fillWindow(part.vertices(), operation == RoiPartOperation.ADD, sourceWidth, sourceHeight,
+                        window, result, cancelled);
+            }
+        }
+        return result;
+    }
+
+    private static void fillWindow(List<ReviewerRoiVertex> vertices, boolean add, int width, int height,
+            org.atlasalign.application.export.SourcePixelReader.Bounds window, BitSet result, BooleanSupplier cancelled) {
+        int startX = window.minimumX();
+        int endX = Math.min(width, window.maximumXExclusive());
+        if (endX <= startX) return;
+        double[] crossings = new double[vertices.size()];
+        double[] tolerances = new double[vertices.size()];
+        for (int i = 0, j = vertices.size() - 1; i < vertices.size(); j = i++) {
+            var a = vertices.get(j).sourcePoint();
+            var b = vertices.get(i).sourcePoint();
+            tolerances[i] = edgeTolerance(a.x(), a.y(), b.x(), b.y());
+        }
+        for (int y = window.minimumY(); y < Math.min(height, window.maximumYExclusive()); y++) {
+            if (cancelled.getAsBoolean()) throw new CancellationException("Analysis cancelled");
+            int row = (y - window.minimumY()) * window.width();
+            int count = 0;
+            for (int i = 0, j = vertices.size() - 1; i < vertices.size(); j = i++) {
+                var a = vertices.get(j).sourcePoint();
+                var b = vertices.get(i).sourcePoint();
+                double tolerance = tolerances[i];
+                if (y < Math.min(a.y(), b.y()) - tolerance || y > Math.max(a.y(), b.y()) + tolerance) continue;
+                if ((a.y() > y) != (b.y() > y))
+                    crossings[count++] = (b.x() - a.x()) * (y - a.y()) / (b.y() - a.y()) + a.x();
+                // Inclusion on an edge also covers horizontal segments and repeated vertices.
+                int first = Math.max(startX, (int) Math.ceil(Math.min(a.x(), b.x()) - tolerance));
+                int last = Math.min(endX - 1, (int) Math.floor(Math.max(a.x(), b.x()) + tolerance));
+                for (int x = first; x <= last; x++) {
+                    if (Math.abs((x - a.x()) * (b.y() - a.y()) - (y - a.y()) * (b.x() - a.x())) <= tolerance)
+                        result.set(row + x - startX, add);
+                }
+            }
+            Arrays.sort(crossings, 0, count);
+            for (int i = 0; i + 1 < count; i += 2) {
+                int first = Math.max(startX, (int) Math.ceil(crossings[i]));
+                int end = Math.min(endX, (int) Math.ceil(crossings[i + 1]));
+                if (first < end) result.set(row + first - startX, row + end - startX, add);
+            }
+        }
+    }
+
+    /** The same ADD-minus-SUBTRACT rule for bounded display sampling without allocating a full-image mask. */
+    public static boolean containsSourcePixel(final ReviewerRoi roi, final int x, final int y,
+            final int sourceWidth, final int sourceHeight) {
+        if (!roi.finished()) throw new IllegalArgumentException("Finish every polygon part before previewing an export");
+        if (x < 0 || y < 0 || x >= sourceWidth || y >= sourceHeight) return false;
+        boolean included = false;
+        for (final var part : roi.parts()) {
+            if (part.operation() == RoiPartOperation.ADD && contains(part.vertices(), x, y)) { included = true; break; }
+        }
+        if (!included) return false;
+        for (final var part : roi.parts()) {
+            if (part.operation() == RoiPartOperation.SUBTRACT && contains(part.vertices(), x, y)) return false;
+        }
+        return true;
+    }
+
     /** Even-odd containment with polygon edges included deterministically. */
     static boolean contains(
             final List<ReviewerRoiVertex> vertices,
@@ -148,6 +222,10 @@ public final class ManualRoiFootprint {
         return inside;
     }
 
+    private static double edgeTolerance(double ax, double ay, double bx, double by) {
+        return 1e-9 * Math.max(1.0, Math.hypot(bx - ax, by - ay));
+    }
+
     private static boolean onSegment(
             final double ax,
             final double ay,
@@ -157,8 +235,7 @@ public final class ManualRoiFootprint {
             final double y) {
         final double cross = (x - ax) * (by - ay)
                 - (y - ay) * (bx - ax);
-        final double tolerance = 1e-9 * Math.max(1.0,
-                Math.hypot(bx - ax, by - ay));
+        final double tolerance = edgeTolerance(ax, ay, bx, by);
         return Math.abs(cross) <= tolerance
                 && x >= Math.min(ax, bx) - tolerance
                 && x <= Math.max(ax, bx) + tolerance

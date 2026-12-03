@@ -24,16 +24,22 @@ jobs:
           python-version: '3.11'
       - name: Prepare the same clean source distributed to beta users
         run: python scripts/prepare_public_snapshot.py --output public-source
-      - name: Full portable tests and build
+      - name: Prepare Fiji's pinned HDF5 libraries
         working-directory: public-source
-        run: python scripts/test.py --ci
+        run: python .github/fiji-libraries/prepare.py
+      - name: Test and build the six Fiji plugin modules
+        working-directory: public-source
+        run: python scripts/test.py --ci --fiji
       - name: Package beta and updater input
         working-directory: public-source
         run: python scripts/package_beta.py --output dist
       - name: Check bundle and launch Java on this platform
         working-directory: public-source
-        run: python scripts/smoke_bundle.py dist/atlasalign-lite-0.1.0-beta.1
+        run: python scripts/smoke_bundle.py dist/atlasalign-lite-0.1.0-beta.3-SNAPSHOT
       - uses: actions/upload-artifact@v4
         with:
           name: beta-${{ matrix.os }}
           path: public-source/dist
+      - name: Test and build the separate ABBA adapter
+        working-directory: public-source
+        run: mvn --batch-mode --no-transfer-progress -pl atlasalign-abba-adapter -am verify

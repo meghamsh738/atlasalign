@@ -172,6 +172,29 @@ class ReviewConfidenceEvaluatorTest {
     }
 
     @Test
+    void manualRegionPlacementDoesNotReportUnmeasuredTissueOverlapAsZero() {
+        final AlignmentReviewSession session = new AlignmentReviewSession(
+                ReviewTestFixtures.basis(SectionGeometry.MANUAL_UNCLASSIFIED));
+
+        final ReviewConfidenceReport report = session.confidence();
+
+        assertEquals(ConfidenceEvidenceCategory.MANUAL_ONLY,
+                report.category());
+        assertTrue(report.evidence().stream().anyMatch(item ->
+                item.metric() == ConfidenceMetric.ATLAS_TISSUE_DICE
+                        && item.status() == ConfidenceEvidenceStatus.UNAVAILABLE
+                        && item.value().isEmpty()
+                        && item.explanation().contains("No tissue segmentation")));
+        assertTrue(report.evidence().stream().anyMatch(item ->
+                item.metric() == ConfidenceMetric.TISSUE_DAMAGE
+                        && item.status() == ConfidenceEvidenceStatus.UNAVAILABLE
+                        && item.value().isEmpty()));
+        assertTrue(report.evidence().stream().noneMatch(item ->
+                item.metric() == ConfidenceMetric.ATLAS_TISSUE_DICE
+                        && item.status() == ConfidenceEvidenceStatus.CAUTION));
+    }
+
+    @Test
     void tinyPositiveDiceIsNotPresentedAsSupportingEvidence() {
         final ReviewConfidenceReport report =
                 new AlignmentReviewSession(

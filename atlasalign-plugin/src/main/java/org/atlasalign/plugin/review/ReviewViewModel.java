@@ -145,6 +145,15 @@ public record ReviewViewModel(
         return reviewState.observedAnatomicalHemisphere();
     }
 
+    public boolean needsSectionShapeChoice() {
+        return reviewState.content().reviewSectionMode() == org.atlasalign.application.ReviewSectionMode.FULL
+                && geometry() == SectionGeometry.PARTIAL_OR_DAMAGED
+                && reviewState.basis().initialPlaneProposal()
+                    .flatMap(org.atlasalign.application.InitialPlaneProposal::fallbackReason)
+                    .filter(reason -> reason == org.atlasalign.application.ManualFallbackReason.VIRTUAL_HALF_PREPARATION_MANUAL_REQUIRED)
+                    .isPresent();
+    }
+
     public SectionGeometry geometry() {
         return reviewState.basis().proposal().geometry().geometry();
     }

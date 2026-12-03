@@ -13,7 +13,7 @@
 
   <groupId>org.atlasalign</groupId>
   <artifactId>atlasalign-lite</artifactId>
-  <version>0.1.0-beta.1</version>
+  <version>0.1.0-beta.3-SNAPSHOT</version>
   <packaging>pom</packaging>
 
   <name>AtlasAlign Lite</name>
@@ -159,6 +159,16 @@
   </dependencyManagement>
 
   <repositories>
+    <repository>
+      <id>central</id>
+      <url>https://repo.maven.apache.org/maven2</url>
+      <snapshots><enabled>false</enabled></snapshots>
+    </repository>
+    <repository>
+      <id>ome-releases</id>
+      <url>https://artifacts.openmicroscopy.org/artifactory/ome.releases</url>
+      <snapshots><enabled>false</enabled></snapshots>
+    </repository>
     <repository>
       <id>scijava.public</id>
       <url>https://maven.scijava.org/content/groups/public</url>

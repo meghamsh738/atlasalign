@@ -35,6 +35,9 @@ class ManualRoiFootprintTest {
         assertFalse(footprint.containsSourcePixel(4, 4));
         assertFalse(footprint.containsSourcePixel(0, 0));
         assertEquals(27, footprint.pixelCount());
+        for (int y = -1; y <= 8; y++) for (int x = -1; x <= 9; x++) {
+            assertEquals(footprint.containsSourcePixel(x, y), ManualRoiFootprint.containsSourcePixel(roi, x, y, 9, 8));
+        }
     }
 
     @Test
@@ -57,6 +60,33 @@ class ManualRoiFootprintTest {
         assertTrue(footprint.containsSourcePixel(1, 1));
         assertTrue(footprint.containsSourcePixel(6, 5));
         assertFalse(footprint.containsSourcePixel(4, 3));
+        for (int y = 0; y < 7; y++) for (int x = 0; x < 8; x++) {
+            assertEquals(footprint.containsSourcePixel(x, y), ManualRoiFootprint.containsSourcePixel(roi, x, y, 8, 7));
+        }
+    }
+
+    @Test
+    void analysisWindowMatchesEveryPixelWithCroppedPiecesHolesAndEdges() {
+        var random = new java.util.Random(1269L);
+        var window = new org.atlasalign.application.export.SourcePixelReader.Bounds(3, 4, 46, 32);
+        for (int trial = 0; trial < 40; trial++) {
+            Point2D[] ring = new Point2D[16];
+            for (int i = 0; i < ring.length; i++)
+                ring[i] = point(random.nextInt(52) + random.nextDouble(), random.nextInt(36));
+            var roi = new ReviewerRoi("a", "a", ReviewerRoiSide.UNKNOWN, Optional.empty(),
+                    List.of(part("subtract", RoiPartOperation.SUBTRACT, point(7, 8), point(15, 9),
+                                    point(11, 16), point(7, 16)),
+                            part("add", RoiPartOperation.ADD, ring),
+                            part("horizontal", RoiPartOperation.ADD,
+                                    point(4.00000000001, 4), point(37, 4.000000000001),
+                                    point(38, 10), point(8, 12), point(8, 12))), true, true);
+            var actual = ManualRoiFootprint.rasterizeWindow(roi, 42, 30, window, () -> false);
+            for (int y = 0; y < window.height(); y++) for (int x = 0; x < window.width(); x++)
+                assertEquals(ManualRoiFootprint.containsSourcePixel(roi, x + 3, y + 4, 42, 30),
+                        actual.get(y * window.width() + x), "Trial " + trial + " at " + x + "," + y);
+            org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                    () -> ManualRoiFootprint.rasterizeWindow(roi, 42, 30, window, () -> true));
+        }
     }
 
     private static ReviewerRoiPart part(final String id,

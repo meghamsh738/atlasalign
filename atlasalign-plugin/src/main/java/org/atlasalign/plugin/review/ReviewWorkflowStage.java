@@ -5,12 +5,12 @@ package org.atlasalign.plugin.review;
  * and never creates a scientific review revision.
  */
 public enum ReviewWorkflowStage {
-    SETUP_AND_PLANE(0, "0 Setup & Plane"),
+    SETUP_AND_PLANE(0, "Outline & plane"),
     MATCH(1, "Match (Advanced)"),
-    BORDER(2, "1 Border"),
-    INTERIOR(3, "2 Interior"),
-    STRUCTURE(4, "3 Draw ROIs"),
-    ACCEPT_EXPORT(5, "4 Review & Export");
+    BORDER(2, "Border"),
+    INTERIOR(3, "Interior"),
+    STRUCTURE(4, "ROIs"),
+    ACCEPT_EXPORT(5, "Export");
 
     private final int index;
     private final String label;

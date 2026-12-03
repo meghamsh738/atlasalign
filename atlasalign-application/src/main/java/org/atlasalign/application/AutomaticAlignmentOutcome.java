@@ -8,6 +8,7 @@ import java.util.Objects;
  */
 public sealed interface AutomaticAlignmentOutcome permits
         AutomaticAlignmentOutcome.Success,
+        AutomaticAlignmentOutcome.HalfSectionDraft,
         AutomaticAlignmentOutcome.Unavailable,
         AutomaticAlignmentOutcome.ManualRequired,
         AutomaticAlignmentOutcome.NotAttempted {
@@ -23,6 +24,15 @@ public sealed interface AutomaticAlignmentOutcome permits
                     .verifiedRuntimeProvenance().isEmpty()) {
                 throw new IllegalArgumentException(
                         "Automatic success requires verified local DeepSlice diagnostics and runtime provenance");
+            }
+        }
+    }
+
+    record HalfSectionDraft(InitialPlaneProposal proposal)
+            implements AutomaticAlignmentOutcome {
+        public HalfSectionDraft {
+            if (Objects.requireNonNull(proposal, "proposal").source() != InitialPlaneSource.HALF_SECTION_ATLAS_MATCH) {
+                throw new IllegalArgumentException("Half-section draft requires atlas-match provenance");
             }
         }
     }
@@ -71,6 +81,9 @@ public sealed interface AutomaticAlignmentOutcome permits
         if (proposal.source() == InitialPlaneSource.MANUAL_ONLY) {
             return new NotAttempted(
                     "Automatic alignment was disabled for this session");
+        }
+        if (proposal.source() == InitialPlaneSource.HALF_SECTION_ATLAS_MATCH) {
+            return new HalfSectionDraft(proposal);
         }
         if (preparation instanceof VirtualHalfPreparationOutcome.ManualRequired required) {
             return new ManualRequired(required.reason(), required.auditMessage());

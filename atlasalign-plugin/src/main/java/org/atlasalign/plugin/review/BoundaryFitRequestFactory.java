@@ -6,15 +6,19 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.atlasalign.application.AlignmentReviewState;
 import org.atlasalign.application.AtlasOrientation;
+import org.atlasalign.application.HalfFitSideSuggestion;
 import org.atlasalign.application.ManualWarpPrecondition;
 import org.atlasalign.application.ObservedAnatomicalHemisphere;
 import org.atlasalign.application.ReviewSectionMode;
 import org.atlasalign.application.ReviewedTissueSupport;
+import org.atlasalign.application.SectionGeometry;
 import org.atlasalign.application.manual.BoundaryFitAnchor;
 import org.atlasalign.application.manual.BoundaryFitDraft;
 import org.atlasalign.application.manual.BoundaryFitMatch;
@@ -22,8 +26,10 @@ import org.atlasalign.application.manual.BoundaryFitModel;
 import org.atlasalign.application.manual.BoundaryFitRequest;
 import org.atlasalign.application.manual.BoundaryFitSample;
 import org.atlasalign.application.manual.BoundaryFitSolver;
+import org.atlasalign.application.manual.BoundaryExteriorArc;
 import org.atlasalign.application.manual.BoundaryWarpRequest;
 import org.atlasalign.application.manual.ManualHemisphereWarp2D;
+import org.atlasalign.application.manual.RetainedExterior;
 import org.atlasalign.atlas.AtlasCoronalPlane;
 import org.atlasalign.core.AffineTransform2D;
 import org.atlasalign.core.Point2D;
@@ -71,8 +77,11 @@ final class BoundaryFitRequestFactory {
         }
         final Optional<ManualHemisphereWarp2D.AtlasSide> sampleSide;
         if (sectionMode == ReviewSectionMode.HALF) {
-            sampleSide = Optional.of(sideForObserved(
-                    content.observedHemisphere()));
+            sampleSide = Optional.of(HalfFitSideSuggestion.atlasSideFor(
+                    state.basis().proposal().geometry().geometry(),
+                    content.orientation(), content.observedHemisphere())
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Choose the visible anatomical left or right side, or adjust Setup so the half is clear.")));
         } else if (sectionMode == ReviewSectionMode.DISJOINED) {
             sampleSide = Optional.of(activeSide);
         } else {
@@ -83,7 +92,8 @@ final class BoundaryFitRequestFactory {
         List<BoundaryFitSample> tissue = tissueExterior(support);
         if (sectionMode == ReviewSectionMode.HALF) {
             tissue = excludeProbableHalfCutEdge(tissue,
-                    content.observedHemisphere(), content.orientation());
+                    content.observedHemisphere(), content.orientation(),
+                    state.basis().proposal().geometry().geometry());
         }
         /*
          * The fitted source coordinates live after the reviewer's explicit
@@ -276,13 +286,11 @@ final class BoundaryFitRequestFactory {
                 new IllegalStateException(
                         "Re-suggest or edit the tissue crop before pairing its border."));
         final ReviewSectionMode sectionMode = content.reviewSectionMode();
-        final List<BoundaryFitSample> atlas = atlasExterior(
-                state, plane, Optional.of(activeSide), true);
-        List<BoundaryFitSample> tissue = tissueExterior(support);
-        if (sectionMode == ReviewSectionMode.HALF) {
-            tissue = excludeProbableHalfCutEdge(tissue,
-                    content.observedHemisphere(), content.orientation());
-        }
+        final List<BoundaryExteriorArc> exteriorArcs = atlasExteriorArcs(
+                state, plane, activeSide);
+        final List<BoundaryFitSample> atlas = exteriorArcs.stream()
+                .flatMap(arc -> arc.samples().stream()).toList();
+        final List<BoundaryFitSample> tissue = strictTissueExterior(support, atlas);
         final double middle =
                 (state.basis().atlas().atlasPlaneWidth() - 1.0) * 0.5;
         final double lastY =
@@ -302,31 +310,13 @@ final class BoundaryFitRequestFactory {
                 support.width(), support.height(),
                 ManualWarpPrecondition.capture(state),
                 state.basis().sourceSnapshot().pixelSha256(),
-                state.basis().atlas().identitySha256());
-    }
-
-    private static ManualHemisphereWarp2D.AtlasSide sideForObserved(
-            final ObservedAnatomicalHemisphere observed) {
-        return switch (observed) {
-            case LEFT -> ManualHemisphereWarp2D.AtlasSide.LEFT;
-            case RIGHT -> ManualHemisphereWarp2D.AtlasSide.RIGHT;
-            case BOTH, UNSURE -> throw new IllegalStateException(
-                    "Choose the visible anatomical left or right side before fitting a Half section.");
-        };
+                state.basis().atlas().identitySha256(), exteriorArcs);
     }
 
     private static List<BoundaryFitSample> atlasExterior(
             final AlignmentReviewState state,
             final AtlasCoronalPlane plane,
             final Optional<ManualHemisphereWarp2D.AtlasSide> selectedSide) {
-        return atlasExterior(state, plane, selectedSide, false);
-    }
-
-    private static List<BoundaryFitSample> atlasExterior(
-            final AlignmentReviewState state,
-            final AtlasCoronalPlane plane,
-            final Optional<ManualHemisphereWarp2D.AtlasSide> selectedSide,
-            final boolean includeHemisphereWarp) {
         final int width = plane.width();
         final int height = plane.height();
         final int[] labels = plane.annotationId();
@@ -379,27 +369,11 @@ final class BoundaryFitRequestFactory {
         final List<BoundaryFitSample> mapped = new ArrayList<>();
         for (final RawSample sample : downsample(raw,
                 MAXIMUM_SAMPLES_PER_BOUNDARY)) {
-            final ManualHemisphereWarp2D.AtlasSide sampleSide =
-                    sample.point().x() < middle
-                            ? ManualHemisphereWarp2D.AtlasSide.LEFT
-                            : ManualHemisphereWarp2D.AtlasSide.RIGHT;
-            final Point2D point = includeHemisphereWarp
-                    ? state.mapAtlasToPreview(sampleSide, sample.point())
-                    : state.mapAtlasBeforeHemisphereWarp(sample.point());
-            final Point2D mappedX = includeHemisphereWarp
-                    ? state.mapAtlasToPreview(sampleSide,
-                    new Point2D(sample.point().x() + 1,
-                            sample.point().y()))
-                    : state.mapAtlasBeforeHemisphereWarp(
-                    new Point2D(sample.point().x() + 1,
-                            sample.point().y()));
-            final Point2D mappedY = includeHemisphereWarp
-                    ? state.mapAtlasToPreview(sampleSide,
-                    new Point2D(sample.point().x(),
-                            sample.point().y() + 1))
-                    : state.mapAtlasBeforeHemisphereWarp(
-                    new Point2D(sample.point().x(),
-                            sample.point().y() + 1));
+            final Point2D point = state.mapAtlasBeforeHemisphereWarp(sample.point());
+            final Point2D mappedX = state.mapAtlasBeforeHemisphereWarp(
+                    new Point2D(sample.point().x() + 1, sample.point().y()));
+            final Point2D mappedY = state.mapAtlasBeforeHemisphereWarp(
+                    new Point2D(sample.point().x(), sample.point().y() + 1));
             final double m00 = mappedX.x() - point.x();
             final double m10 = mappedX.y() - point.y();
             final double m01 = mappedY.x() - point.x();
@@ -416,6 +390,293 @@ final class BoundaryFitRequestFactory {
                             + m00 * sample.normal().y()) / determinant)));
         }
         return sortAroundCentroid(mapped);
+    }
+
+    /** Builds every ordered, connected piece of the selected side's exterior. */
+    static List<BoundaryExteriorArc> atlasExteriorArcs(
+            final AlignmentReviewState state,
+            final AtlasCoronalPlane plane,
+            final ManualHemisphereWarp2D.AtlasSide selectedSide) {
+        final int width = plane.width();
+        final int height = plane.height();
+        final int[] labels = plane.annotationId();
+        final boolean[] exterior = exteriorBackground(width, height, labels);
+        final List<RawExteriorArc> rawArcs = orderedExteriorArcs(
+                width, height, labels, exterior, selectedSide);
+        final List<BoundaryExteriorArc> result = new ArrayList<>(rawArcs.size());
+        final Map<String, Integer> identifiers = new HashMap<>();
+        for (final RawExteriorArc rawArc : rawArcs) {
+            final RawSample first = rawArc.samples().get(0);
+            final String stem = String.format(
+                    java.util.Locale.ROOT,
+                    "atlas-exterior-%s-%d-%d-%d-%d",
+                    selectedSide.name().toLowerCase(java.util.Locale.ROOT),
+                    Math.round(first.point().x()), Math.round(first.point().y()),
+                    Math.round(first.normal().x()), Math.round(first.normal().y()));
+            final int occurrence = identifiers.merge(stem, 1, Integer::sum);
+            final String id = occurrence == 1 ? stem : stem + "-" + occurrence;
+            result.add(mapExteriorArc(state, selectedSide, rawArc, id));
+        }
+        if (result.isEmpty()) {
+            throw new IllegalStateException(
+                    "The selected atlas side has no traceable exterior border.");
+        }
+        return List.copyOf(result);
+    }
+
+    /** Same complete exterior topology as Border, in the side mesh's source space. */
+    static List<RetainedExterior.Path> interiorExteriorPaths(
+            final AlignmentReviewState state, final AtlasCoronalPlane plane,
+            final List<ManualHemisphereWarp2D.AtlasSide> sides) {
+        final int[] labels = plane.annotationId();
+        final boolean[] exterior = exteriorBackground(plane.width(), plane.height(), labels);
+        final List<RetainedExterior.Path> result = new ArrayList<>();
+        for (var side : sides) {
+            final List<RawExteriorArc> arcs = orderedExteriorArcs(
+                    plane.width(), plane.height(), labels, exterior, side);
+            if (arcs.isEmpty())
+                throw new IllegalStateException("The required atlas side " + side + " has no exterior to lock.");
+            for (var arc : arcs) {
+                final List<Point2D> global = arc.samples().stream().map(RawSample::point)
+                        .map(state.preOutlineAtlasToPreview()::apply).toList();
+                final List<Point2D> outlined = state.content().outlineWarp()
+                        .map(warp -> warp instanceof org.atlasalign.application.manual.BoundaryAuthoritativeTransform2D exact
+                                ? exact.mapPath(global, arc.closed())
+                                : global.stream().map(warp::apply).toList()).orElse(global);
+                final List<Point2D> sources = outlined.stream()
+                        .map(state.content().postOutlinePreviewAdjustment()::apply)
+                        .map(point -> state.content().manualSidePlacement().apply(side, point)).toList();
+                result.add(new RetainedExterior.Path(side, sources, arc.closed()));
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static BoundaryExteriorArc mapExteriorArc(
+            final AlignmentReviewState state,
+            final ManualHemisphereWarp2D.AtlasSide side,
+            final RawExteriorArc rawArc,
+            final String id) {
+        final List<BoundaryFitSample> mapped = new ArrayList<>(rawArc.samples().size());
+        for (final RawSample raw : rawArc.samples()) {
+            final Point2D point = state.mapAtlasToPreview(side, raw.point());
+            final Point2D mappedX = state.mapAtlasToPreview(side,
+                    new Point2D(raw.point().x() + 1, raw.point().y()));
+            final Point2D mappedY = state.mapAtlasToPreview(side,
+                    new Point2D(raw.point().x(), raw.point().y() + 1));
+            final double m00 = mappedX.x() - point.x();
+            final double m10 = mappedX.y() - point.y();
+            final double m01 = mappedY.x() - point.x();
+            final double m11 = mappedY.y() - point.y();
+            final double determinant = m00 * m11 - m01 * m10;
+            if (!Double.isFinite(determinant) || Math.abs(determinant) < 1e-12) {
+                continue;
+            }
+            mapped.add(new BoundaryFitSample(point, new Point2D(
+                    (m11 * raw.normal().x() - m10 * raw.normal().y()) / determinant,
+                    (-m01 * raw.normal().x() + m00 * raw.normal().y()) / determinant)));
+        }
+        if (mapped.size() < (rawArc.closed() ? 3 : 2)) {
+            throw new IllegalStateException(
+                    "The selected atlas exterior contains a piece too short to represent safely.");
+        }
+        final List<BoundaryFitSample> exact;
+        if (state.content().hemisphereWarp().isPresent()) {
+            final List<Point2D> rawPath = rawArc.samples().stream()
+                    .map(RawSample::point).toList();
+            final List<Point2D> exactPath = state.mapAtlasPathToPreview(
+                    side, rawPath, rawArc.closed());
+            exact = exactPath.stream().map(point -> {
+                final BoundaryFitSample nearest = mapped.stream()
+                        .min(Comparator.comparingDouble(sample -> Math.hypot(
+                                sample.point().x() - point.x(),
+                                sample.point().y() - point.y())))
+                        .orElseThrow();
+                return new BoundaryFitSample(point, nearest.normal());
+            }).toList();
+        } else {
+            exact = List.copyOf(mapped);
+        }
+        return new BoundaryExteriorArc(id, exact, rawArc.closed());
+    }
+
+    /** Traces all exterior contours, then splits at side and medial-edge breaks. */
+    private static List<RawExteriorArc> orderedExteriorArcs(
+            final int width,
+            final int height,
+            final int[] labels,
+            final boolean[] exterior,
+            final ManualHemisphereWarp2D.AtlasSide side) {
+        final List<ExteriorEdge> edges = new ArrayList<>();
+        final Map<Long, List<Integer>> outgoing = new HashMap<>();
+        final double middle = (width - 1.0) * 0.5;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                if (labels[y * width + x] == 0) {
+                    continue;
+                }
+                final boolean onSelectedSide = side
+                        == (x < middle
+                                ? ManualHemisphereWarp2D.AtlasSide.LEFT
+                                : ManualHemisphereWarp2D.AtlasSide.RIGHT);
+                if (isExterior(width, height, exterior, x, y - 1)) {
+                    addEdge(edges, outgoing, x, y, x + 1, y, 0, x, y, 0, -1,
+                            onSelectedSide);
+                }
+                if (isExterior(width, height, exterior, x + 1, y)) {
+                    addEdge(edges, outgoing, x + 1, y, x + 1, y + 1, 1, x, y, 1, 0,
+                            onSelectedSide);
+                }
+                if (isExterior(width, height, exterior, x, y + 1)) {
+                    addEdge(edges, outgoing, x + 1, y + 1, x, y + 1, 2, x, y, 0, 1,
+                            onSelectedSide);
+                }
+                if (isExterior(width, height, exterior, x - 1, y)) {
+                    addEdge(edges, outgoing, x, y + 1, x, y, 3, x, y, -1, 0,
+                            onSelectedSide);
+                }
+            }
+        }
+        final boolean[] used = new boolean[edges.size()];
+        final List<RawExteriorArc> result = new ArrayList<>();
+        for (int start = 0; start < edges.size(); start++) {
+            if (used[start]) {
+                continue;
+            }
+            final List<ExteriorEdge> contour = new ArrayList<>();
+            final long startVertex = edges.get(start).start();
+            int index = start;
+            boolean closed = false;
+            while (index >= 0 && !used[index]) {
+                final ExteriorEdge edge = edges.get(index);
+                used[index] = true;
+                contour.add(edge);
+                if (edge.end() == startVertex) {
+                    closed = true;
+                    break;
+                }
+                int next = -1;
+                int bestTurn = Integer.MAX_VALUE;
+                for (final int candidate : outgoing.getOrDefault(edge.end(), List.of())) {
+                    if (used[candidate]) {
+                        continue;
+                    }
+                    final int turn =
+                            Math.floorMod(edges.get(candidate).direction() - edge.direction(), 4);
+                    final int rank =
+                            switch (turn) {
+                                case 1 -> 0; // Keep diagonal-touching components separate.
+                                case 0 -> 1;
+                                case 3 -> 2;
+                                default -> 3;
+                            };
+                    if (rank < bestTurn) {
+                        bestTurn = rank;
+                        next = candidate;
+                    }
+                }
+                index = next;
+            }
+            if (contour.isEmpty()) {
+                continue;
+            }
+            int breakAt = -1;
+            for (int position = 0; position < contour.size(); position++) {
+                if (!contour.get(position).allowed()) {
+                    breakAt = position;
+                    break;
+                }
+            }
+            if (breakAt < 0) {
+                final List<RawSample> samples = distinctEdgeSamples(contour, 0, contour.size());
+                if (samples.size() < 3) {
+                    throw new IllegalStateException(
+                            "An atlas exterior component is too small to represent as a closed Border arc.");
+                }
+                result.add(new RawExteriorArc(samples, closed));
+                continue;
+            }
+            List<RawSample> run = new ArrayList<>();
+            for (int offset = 1; offset <= contour.size(); offset++) {
+                final ExteriorEdge edge = contour.get(
+                        Math.floorMod(breakAt + offset, contour.size()));
+                if (edge.allowed()) {
+                    if (run.isEmpty() || !run.get(run.size() - 1).point()
+                            .equals(edge.sample().point())) {
+                        run.add(edge.sample());
+                    }
+                } else {
+                    appendOpenArc(result, run);
+                    run = new ArrayList<>();
+                }
+            }
+            appendOpenArc(result, run);
+        }
+        return List.copyOf(result);
+    }
+
+    private static void appendOpenArc(
+            final List<RawExteriorArc> result,
+            final List<RawSample> samples) {
+        if (samples.size() >= 2) {
+            result.add(new RawExteriorArc(List.copyOf(samples), false));
+        } else if (!samples.isEmpty()) {
+            throw new IllegalStateException(
+                    "An atlas exterior break leaves a piece too short to cover safely.");
+        }
+    }
+
+    private static List<RawSample> distinctEdgeSamples(
+            final List<ExteriorEdge> contour,
+            final int from,
+            final int count) {
+        final List<RawSample> samples = new ArrayList<>();
+        for (int offset = 0; offset < count; offset++) {
+            final RawSample sample = contour.get(from + offset).sample();
+            if (samples.isEmpty() || !samples.get(samples.size() - 1)
+                    .point().equals(sample.point())) {
+                samples.add(sample);
+            }
+        }
+        if (samples.size() > 1 && samples.get(0).point().equals(
+                samples.get(samples.size() - 1).point())) {
+            samples.remove(samples.size() - 1);
+        }
+        return List.copyOf(samples);
+    }
+
+    private static void addEdge(
+            final List<ExteriorEdge> edges,
+            final Map<Long, List<Integer>> outgoing,
+            final int startX,
+            final int startY,
+            final int endX,
+            final int endY,
+            final int direction,
+            final int x,
+            final int y,
+            final int normalX,
+            final int normalY,
+            final boolean allowed) {
+        outgoing.computeIfAbsent(vertex(startX, startY), ignored -> new ArrayList<>())
+                .add(edges.size());
+        edges.add(new ExteriorEdge(
+                vertex(startX, startY), vertex(endX, endY), direction,
+                new RawSample(new Point2D(x, y), new Point2D(normalX, normalY)),
+                allowed));
+    }
+
+    private static long vertex(final int x, final int y) {
+        return ((long) x << 32) | Integer.toUnsignedLong(y);
+    }
+
+    private record ExteriorEdge(
+            long start, long end, int direction, RawSample sample, boolean allowed) {}
+
+    private record RawExteriorArc(List<RawSample> samples, boolean closed) {
+        private RawExteriorArc {
+            samples = List.copyOf(samples);
+        }
     }
 
     /**
@@ -545,6 +806,86 @@ final class BoundaryFitRequestFactory {
         return downsample(samples, MAXIMUM_SAMPLES_PER_BOUNDARY);
     }
 
+    /** Keep one actual contour; concatenating pieces invents tissue between them. */
+    private static List<BoundaryFitSample> strictTissueExterior(
+            final ReviewedTissueSupport support, final List<BoundaryFitSample> atlas) {
+        if (atlas.isEmpty()) {
+            throw new IllegalStateException("The active atlas side has no exposed border.");
+        }
+        final List<List<Point2D>> ranked =
+                support.polygons().stream()
+                        .sorted(
+                                Comparator.comparingDouble(
+                                        polygon -> componentDistance(polygon, atlas)))
+                        .toList();
+        if (ranked.isEmpty()) {
+            throw new IllegalStateException("The detected tissue has no border to match.");
+        }
+        if (ranked.size() > 1
+                && Math.abs(
+                                componentDistance(ranked.get(0), atlas)
+                                        - componentDistance(ranked.get(1), atlas))
+                        < 0.5) {
+            throw new IllegalStateException(
+                    "Two tissue pieces are equally close to the active atlas side. Adjust its placement before preparing Border points.");
+        }
+        final List<Point2D> polygon = ranked.get(0);
+        final List<BoundaryFitSample> samples = new ArrayList<>();
+        final double direction = Math.signum(signedAreaTwice(polygon));
+        for (int index = 0; index < polygon.size(); index++) {
+            final Point2D previous = polygon.get(Math.floorMod(index - 1, polygon.size()));
+            final Point2D point = polygon.get(index);
+            final Point2D next = polygon.get((index + 1) % polygon.size());
+            final double dx = next.x() - previous.x();
+            final double dy = next.y() - previous.y();
+            if (Math.hypot(dx, dy) > 1e-12) {
+                samples.add(
+                        new BoundaryFitSample(
+                                point,
+                                direction > 0 ? new Point2D(dy, -dx) : new Point2D(-dy, dx)));
+            }
+        }
+        if (!samples.isEmpty()) {
+            samples.add(samples.get(0));
+        }
+        return List.copyOf(samples);
+    }
+
+    private static double componentDistance(
+            final List<Point2D> polygon, final List<BoundaryFitSample> atlas) {
+        double sum = 0;
+        final List<BoundaryFitSample> probes = downsample(atlas, 64);
+        for (final BoundaryFitSample sample : probes) {
+            double nearest = Double.POSITIVE_INFINITY;
+            for (int index = 0; index < polygon.size(); index++) {
+                final Point2D first = polygon.get(index);
+                final Point2D next = polygon.get((index + 1) % polygon.size());
+                final double dx = next.x() - first.x();
+                final double dy = next.y() - first.y();
+                final double lengthSquared = dx * dx + dy * dy;
+                final double fraction =
+                        lengthSquared == 0
+                                ? 0
+                                : Math.max(
+                                        0,
+                                        Math.min(
+                                                1,
+                                                ((sample.point().x() - first.x()) * dx
+                                                                + (sample.point().y() - first.y())
+                                                                        * dy)
+                                                        / lengthSquared));
+                nearest =
+                        Math.min(
+                                nearest,
+                                Math.hypot(
+                                        sample.point().x() - first.x() - fraction * dx,
+                                        sample.point().y() - first.y() - fraction * dy));
+            }
+            sum += nearest;
+        }
+        return sum / probes.size();
+    }
+
     private static double signedAreaTwice(
             final List<Point2D> polygon) {
         double area = 0;
@@ -560,10 +901,23 @@ final class BoundaryFitRequestFactory {
     private static List<BoundaryFitSample> excludeProbableHalfCutEdge(
             final List<BoundaryFitSample> samples,
             final ObservedAnatomicalHemisphere observed,
-            final AtlasOrientation orientation) {
-        final boolean visibleOnImageLeft = (observed
-                == ObservedAnatomicalHemisphere.LEFT)
-                != orientation.reflected();
+            final AtlasOrientation orientation,
+            final SectionGeometry geometry) {
+        final boolean visibleOnImageLeft;
+        if (observed == ObservedAnatomicalHemisphere.LEFT
+                || observed == ObservedAnatomicalHemisphere.RIGHT) {
+            visibleOnImageLeft = (observed
+                    == ObservedAnatomicalHemisphere.LEFT)
+                    != orientation.reflected();
+        } else if (observed == ObservedAnatomicalHemisphere.UNSURE
+                && geometry == SectionGeometry.IMAGE_LEFT_HALF) {
+            visibleOnImageLeft = true;
+        } else if (observed == ObservedAnatomicalHemisphere.UNSURE
+                && geometry == SectionGeometry.IMAGE_RIGHT_HALF) {
+            visibleOnImageLeft = false;
+        } else {
+            return samples;
+        }
         double minimum = Double.POSITIVE_INFINITY;
         double maximum = Double.NEGATIVE_INFINITY;
         for (final BoundaryFitSample sample : samples) {

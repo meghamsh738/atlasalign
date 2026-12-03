@@ -25,6 +25,45 @@ import org.junit.jupiter.api.Test;
 class ManualWarpControlReviewEditTest {
 
     @Test
+    void explicitMoveCannotInstallAFreeControlAtAnotherTarget() {
+        final var basis = ReviewTestFixtures.basis(SectionGeometry.FULL);
+        final var session = outlinedSession(basis);
+        final var controls = controls(ManualHemisphereWarp2D.AtlasSide.LEFT, "structure:DG");
+        final var legacy =
+                ManualHemisphereWarp2D.fit(
+                        controls, session.state().content().orientation(), exactOutline());
+        session.apply(
+                new ReviewEdit.ReplaceManualWarpControlGroup(
+                        ManualHemisphereWarp2D.AtlasSide.LEFT,
+                        "structure:DG",
+                        controls,
+                        ManualWarpPrecondition.capture(session.state()),
+                        legacy));
+        final var free =
+                ManualHemisphereWarp2D.fitConstrained(
+                        Optional.of(legacy),
+                        controls,
+                        new org.atlasalign.application.manual.ManualWarpConstraints(
+                                java.util.Set.of(), List.of(), java.util.Set.of()),
+                        legacy.orientation(),
+                        legacy.reviewSectionMode(),
+                        legacy.imageMidline(),
+                        legacy.previewWidth(),
+                        legacy.previewHeight());
+        final var before = session.state();
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        session.apply(
+                                new ReviewEdit.MoveManualWarpControlAndInstall(
+                                        "left-1",
+                                        new Point2D(27, 31),
+                                        ManualWarpPrecondition.capture(before),
+                                        free)));
+        assertEquals(before, session.state());
+    }
+
+    @Test
     void replaceMoveUndoRedoAndAcceptanceUseManualGeometryNotLandmarks() {
         final AlignmentReviewBasis basis = ReviewTestFixtures.basis(
                 SectionGeometry.FULL);

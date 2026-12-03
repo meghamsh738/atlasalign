@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import org.atlasalign.core.BinaryMask;
 
 /**
@@ -124,6 +125,69 @@ public final class TissueSupportDetector {
             return fluorescence;
         }
         return primary;
+    }
+
+    /**
+     * Supplies a wider fluorescence outline when the bright signal samples
+     * only part of an otherwise isolated section. It is a separate candidate
+     * for atlas comparison and does not change the primary tissue mask.
+     */
+    public Optional<BinaryMask> lowSignalSectionEnvelope(
+            final float[] pixels, final BinaryMask existingSupport) {
+        final int width = existingSupport.width();
+        final int height = existingSupport.height();
+        if (pixels.length != Math.multiplyExact(width, height)) {
+            throw new IllegalArgumentException("Review pixels must match the tissue support");
+        }
+        final float[] sorted = pixels.clone();
+        Arrays.sort(sorted);
+        final int last = sorted.length - 1;
+        final double lower = sorted[(int) (last * 0.005)];
+        final double upper = sorted[(int) (last * 0.995)];
+        if (!(upper > lower)) {
+            return Optional.empty();
+        }
+
+        final double[] linearContrast = new double[pixels.length];
+        for (int i = 0; i < pixels.length; i++) {
+            linearContrast[i] = Math.max(0, Math.min(1, (pixels[i] - lower) / (upper - lower)));
+        }
+        final int radius = Math.max(1, (int) Math.round(Math.min(width, height) / 105.0));
+        final double[] smoothed = boxBlur(width, height, boxBlur(width, height, linearContrast, radius), radius);
+        final double[] backgroundSample = new double[(smoothed.length + 15) / 16];
+        for (int i = 0; i < backgroundSample.length; i++) {
+            backgroundSample[i] = smoothed[16 * i];
+        }
+        Arrays.sort(backgroundSample);
+        final double background = backgroundSample[(int) (0.15 * (backgroundSample.length - 1))];
+        final double tissueThreshold = otsuThreshold(smoothed);
+        if (tissueThreshold <= background) {
+            return Optional.empty();
+        }
+        // Weak broad fluorescence above the slide background often belongs
+        // to tissue even when individual bright structures set Otsu's split.
+        final double threshold = background + 0.23 * (tissueThreshold - background);
+        final boolean[] foreground = new boolean[pixels.length];
+        for (int i = 0; i < foreground.length; i++) {
+            foreground[i] = smoothed[i] > threshold;
+        }
+        final BinaryMask envelope = new TissueMaskEnvelope().fillInteriorHoles(
+                retainComponents(width, height, foreground));
+        if (envelope.isEmpty()) {
+            return Optional.empty();
+        }
+        final Suggestion details = describe(envelope, TissueSupportDetectionMethod.FLUORESCENCE_LOW_SIGNAL_OUTLINE);
+        final int oldArea = existingSupport.foregroundCount();
+        final BitSet common = envelope.copyBits();
+        common.and(existingSupport.copyBits());
+        if (envelope.foregroundCount() < 1.08 * oldArea
+                || common.cardinality() < 0.88 * oldArea
+                || details.foregroundFraction() > MAXIMUM_SUPPORT_FRACTION
+                || details.largestComponentFraction() < 0.82
+                || details.borderForegroundFraction() > 0.40) {
+            return Optional.empty();
+        }
+        return Optional.of(envelope);
     }
 
     private static BinaryMask fluorescenceEnvelope(
@@ -343,7 +407,7 @@ public final class TissueSupportDetector {
         return (bestThreshold + 1.0) / HISTOGRAM_BINS;
     }
 
-    private static BinaryMask retainComponents(
+    static BinaryMask retainComponents(
             final int width,
             final int height,
             final boolean[] foreground) {

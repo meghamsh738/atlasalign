@@ -95,8 +95,10 @@ final class ReviewTestFixtures {
             final SectionGeometry geometry,
             final double affineDice,
             final SyntheticPixelReviewPolicy syntheticPolicy) {
-        final TissueGeometryResult geometryResult =
-                new TissueGeometryResult(
+        final boolean manualUnclassified = geometry == SectionGeometry.MANUAL_UNCLASSIFIED;
+        final TissueGeometryResult geometryResult = manualUnclassified
+                ? TissueGeometryResult.manualUnclassified(100, 80)
+                : new TissueGeometryResult(
                         geometry,
                         new MaskBounds(2, 3, 90, 70),
                         1.3,
@@ -113,8 +115,9 @@ final class ReviewTestFixtures {
                                         .BILATERAL_REVIEW_REQUIRED
                                 ? OptionalDouble.empty()
                                 : OptionalDouble.of(45));
-        final SimilarityTransform2D similarity =
-                new SimilarityTransform2D(
+        final SimilarityTransform2D similarity = manualUnclassified
+                ? manualInitialPlacement(456, 320, 100, 80)
+                : new SimilarityTransform2D(
                         CoordinateSpace2D.ATLAS_PLANE_PIXEL,
                         CoordinateSpace2D.PREVIEW_PIXEL,
                         1, 0, 0, 0);
@@ -124,10 +127,12 @@ final class ReviewTestFixtures {
                         geometryResult,
                         similarity,
                         similarity.asAffine(),
-                        RegistrationObjectiveMode
+                        manualUnclassified
+                                ? RegistrationObjectiveMode.MANUAL_REGION_PLACEMENT
+                                : RegistrationObjectiveMode
                                 .EXACT_FULL_RESOLUTION_COMPLETE_BOUNDARY,
-                        0.82,
-                        affineDice);
+                        manualUnclassified ? 0 : 0.82,
+                        manualUnclassified ? 0 : affineDice);
         return new AlignmentReviewBasis(
                 proposal,
                 Optional.empty(),
@@ -137,6 +142,20 @@ final class ReviewTestFixtures {
                 syntheticPolicy,
                 Optional.empty(),
                 new ReviewPreviewDimensions(100, 80));
+    }
+
+    private static SimilarityTransform2D manualInitialPlacement(
+            final int atlasWidth, final int atlasHeight,
+            final int previewWidth, final int previewHeight) {
+        final double scale = 0.92 * Math.min(
+                (previewWidth - 1.0) / (atlasWidth - 1.0),
+                (previewHeight - 1.0) / (atlasHeight - 1.0));
+        return new SimilarityTransform2D(
+                CoordinateSpace2D.ATLAS_PLANE_PIXEL,
+                CoordinateSpace2D.PREVIEW_PIXEL,
+                scale, 0,
+                ((previewWidth - 1.0) - scale * (atlasWidth - 1.0)) * 0.5,
+                ((previewHeight - 1.0) - scale * (atlasHeight - 1.0)) * 0.5);
     }
 
     static SourceImageSnapshot source(final String hashCharacter) {

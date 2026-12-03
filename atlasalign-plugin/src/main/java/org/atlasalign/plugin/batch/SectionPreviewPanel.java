@@ -17,8 +17,8 @@ import org.atlasalign.io.imagej.ImagePlusSourceImage;
 final class SectionPreviewPanel extends JPanel {
     private final Object buildLock = new Object();
     private SwingWorker<BufferedImage, Void> worker;
-    private String sectionId;
-    private String planeDescription;
+    private record PreviewKey(String id, int x, int y, int width, int height, int channel, int z, int time) {}
+    private PreviewKey displayed;
     private BufferedImage image;
     private String message = "Select a section";
 
@@ -30,18 +30,43 @@ final class SectionPreviewPanel extends JPanel {
     }
 
     void showSection(final BatchReviewItem item, final int channel) {
+        final var section = item.section();
+        showRegion(item, section.id(), section.name(), section.minimumX(), section.minimumY(),
+                section.width(), section.height(), channel, null);
+    }
+
+    void showProposal(final BatchSourceContext context, final SlideSectionProposal proposal,
+            final int channel, final BufferedImage slidePreview) {
+        final var bounds = BatchMarkerGeometry.bounds(proposal.markerVertices());
+        showRegion(WholeSlideOverviewPanel.sourcePreviewItem(context), proposal.id(), proposal.name(),
+                bounds.x(), bounds.y(), bounds.width(), bounds.height(), channel, slidePreview);
+    }
+
+    private void showRegion(final BatchReviewItem item, final String id, final String name,
+            final int x, final int y, final int width, final int height, final int channel,
+            final BufferedImage slidePreview) {
         final int selectedChannel = Math.min(channel, item.source().getNChannels());
         final int z = item.source().getZ();
         final int t = item.source().getT();
-        if (!item.section().id().equals(sectionId)) {
-            planeDescription = " • channel " + selectedChannel + ", Z " + z
-                    + ", T " + t + " • display-only contrast";
-        }
-        setToolTipText(item.section().name() + planeDescription);
-        getAccessibleContext().setAccessibleName("Selected section preview: " + item.section().name());
-        if (item.section().id().equals(sectionId)) return;
-        sectionId = item.section().id();
+        setToolTipText(name + " • channel " + selectedChannel + ", Z " + z + ", T " + t + " • display-only contrast");
+        getAccessibleContext().setAccessibleName("Selected section preview: " + name);
+        final var key = new PreviewKey(id, x, y, width, height, selectedChannel, z, t);
+        if (key.equals(displayed)) return;
+        displayed = key;
         if (worker != null) worker.cancel(true);
+        if (slidePreview != null) {
+            // This is the verified detection image in the same source plane. Inspecting markers
+            // can crop this small display image without reading the entire slide again.
+            final double sx = (double) slidePreview.getWidth() / item.source().getWidth();
+            final double sy = (double) slidePreview.getHeight() / item.source().getHeight();
+            final int left = (int) Math.floor(x * sx), top = (int) Math.floor(y * sy);
+            final int right = Math.min(slidePreview.getWidth(), (int) Math.ceil((x + width) * sx));
+            final int bottom = Math.min(slidePreview.getHeight(), (int) Math.ceil((y + height) * sy));
+            image = slidePreview.getSubimage(left, top, right - left, bottom - top);
+            message = "";
+            repaint();
+            return;
+        }
         image = null;
         message = "Loading section preview…";
         repaint();
@@ -49,7 +74,7 @@ final class SectionPreviewPanel extends JPanel {
             @Override protected BufferedImage doInBackground() {
                 // Superseded requests cannot run source scans concurrently.
                 synchronized (buildLock) {
-                    return render(item, selectedChannel, z, t, this::isCancelled);
+                    return renderRegion(item, selectedChannel, z, t, this::isCancelled, x, y, width, height, 320);
                 }
             }
             @Override protected void done() {
@@ -71,9 +96,19 @@ final class SectionPreviewPanel extends JPanel {
         worker.execute();
     }
 
+    void clear() {
+        if (worker != null) worker.cancel(true);
+        displayed = null;
+        image = null;
+        message = "Select a section or proposal";
+        setToolTipText(null);
+        getAccessibleContext().setAccessibleName(message);
+        repaint();
+    }
+
     @Override public void removeNotify() {
         if (worker != null) worker.cancel(true);
-        sectionId = null;
+        displayed = null;
         super.removeNotify();
     }
 
@@ -97,6 +132,32 @@ final class SectionPreviewPanel extends JPanel {
         return renderRegion(item, channel, z, t, cancelled,
                 item.section().minimumX(), item.section().minimumY(),
                 item.section().width(), item.section().height(), 320);
+    }
+
+    static BufferedImage renderWholeSlide(
+            final BatchSourceContext source,
+            final int channel,
+            final int z,
+            final int t,
+            final int maximumDimension,
+            final BooleanSupplier cancelled) {
+        final BatchSourceContext checked = java.util.Objects.requireNonNull(
+                source, "source");
+        final var metadata = checked.verifiedSource().metadata();
+        final int width = metadata.width();
+        final int height = metadata.height();
+        final BatchSection fullSlide = new BatchSection("preview-whole-slide",
+                checked.sourceName(), checked.sourceName(),
+                checked.verifiedSource().pixelSha256(), width, height,
+                0, 0, width, height,
+                java.util.List.of(new org.atlasalign.core.Point2D(0, 0),
+                        new org.atlasalign.core.Point2D(width, 0),
+                        new org.atlasalign.core.Point2D(width, height),
+                        new org.atlasalign.core.Point2D(0, height)),
+                264, BatchReviewStatus.PENDING, "");
+        return renderRegion(new BatchReviewItem(checked.source(),
+                checked.verifiedSource(), fullSlide), channel, z, t,
+                cancelled, 0, 0, width, height, maximumDimension);
     }
 
     static BufferedImage renderRegion(final BatchReviewItem item, final int channel,

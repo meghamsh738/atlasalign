@@ -41,15 +41,15 @@ public final class OpenBatchProjectCommand implements Command {
     @Parameter(label = "Maximum preview dimension", min = "64")
     private int maximumPreviewDimension = 2_048;
 
-    @Parameter(label = "Run DeepSlice separately for every section")
-    private boolean useLocalDeepSlice;
+    @Parameter(label = "Run DeepSlice separately for every section", persist = false)
+    private boolean useLocalDeepSlice = new RuntimeSettings().suggestInitialLevelByDefault();
 
     @Parameter(label = "Verified local DeepSlice runtime",
             style = "directory", persist = false)
     private File deepSliceRuntimeDirectory =
             new RuntimeSettings().paths().deepSliceRuntime().toFile();
 
-    @Parameter(label = "DeepSlice temporary work directory",
+    @Parameter(label = "DeepSlice model and work folder",
             style = "directory", persist = false)
     private File deepSliceWorkDirectory =
             new RuntimeSettings().paths().deepSliceWork().toFile();
