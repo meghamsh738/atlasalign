@@ -275,7 +275,7 @@ public final class CciWorkspacePanel extends JPanel implements AutoCloseable {
             "Available adjacent-span missing in mirror mm³", "Warnings");
     private final JTable seriesTable = new JTable(seriesModel);
     private final JPanel serialTables = new JPanel(new java.awt.GridBagLayout());
-    private final JScrollPane serialSummaryScroll = new JScrollPane(seriesTable);
+    private final JScrollPane serialSummaryScroll = serialTableScroll(seriesTable, 1);
     private final JButton finishPolygonAction = button("Finish polygon", "cciFinishPolygon");
     private final JButton cancelDrawingAction = button("Cancel current drawing", "cciCancelDrawing");
     private final JButton undoAction = button("Undo", "cciUndo");
@@ -1174,31 +1174,42 @@ public final class CciWorkspacePanel extends JPanel implements AutoCloseable {
         // Keep enough height for section rows and the summary at compact window sizes,
         // including platforms with taller table headers and scrollbars.
         final JPanel panel = new JPanel(new BorderLayout(7, 2));
-        final JPanel plan = new JPanel(new java.awt.GridLayout(0, 1, 6, 2));
+        final JPanel plan = new JPanel(new BorderLayout());
         plan.setBorder(BorderFactory.createTitledBorder(
-                "Sampling plan · section spacing is separate from cut thickness and optical Z"));
-        final JPanel planFields = new JPanel(new java.awt.GridLayout(1, 2, 8, 0));
+                "Sampling plan · distance between sections · gaps stay missing"));
+        final JPanel planFields = new JPanel(new java.awt.GridBagLayout());
         final JPanel methodField = new JPanel(new BorderLayout(5, 0));
         methodField.add(new JLabel("Method"), BorderLayout.WEST);
+        samplingMethod.setPreferredSize(new Dimension(220, samplingMethod.getPreferredSize().height));
+        samplingMethod.setMinimumSize(new Dimension(140, samplingMethod.getMinimumSize().height));
         methodField.add(samplingMethod, BorderLayout.CENTER);
         final JPanel intervalField = new JPanel(new BorderLayout(5, 0));
         intervalField.add(new JLabel("Sample interval (µm)"), BorderLayout.WEST);
+        interval.setMinimumSize(new Dimension(60, interval.getMinimumSize().height));
         intervalField.add(interval, BorderLayout.CENTER);
-        planFields.add(methodField);
-        planFields.add(intervalField);
-        plan.add(planFields);
-        final JPanel coverage = new JPanel(new java.awt.GridLayout(1, 2, 8, 0));
-        coverage.add(completeCoverage);
-        coverage.add(new JLabel("Gaps stay missing; no interpolation"));
-        plan.add(coverage);
+        final var planConstraints = new java.awt.GridBagConstraints();
+        planConstraints.gridx = 0;
+        planConstraints.gridy = 0;
+        planConstraints.weightx = 1;
+        planConstraints.fill = java.awt.GridBagConstraints.HORIZONTAL;
+        planFields.add(methodField, planConstraints);
+        planConstraints.gridx = 1;
+        planConstraints.weightx = .4;
+        planConstraints.insets = new java.awt.Insets(0, 8, 0, 0);
+        planFields.add(intervalField, planConstraints);
+        planConstraints.gridx = 2;
+        planConstraints.weightx = 0;
+        planConstraints.fill = java.awt.GridBagConstraints.NONE;
+        completeCoverage.setToolTipText("Confirm that the series covers the intended range. Gaps stay missing; they are not interpolated.");
+        planFields.add(completeCoverage, planConstraints);
+        plan.add(planFields, BorderLayout.CENTER);
         panel.add(plan, BorderLayout.NORTH);
         sectionTable.setFillsViewportHeight(true);
-        var sectionScroll = new JScrollPane(sectionTable); sectionScroll.setColumnHeaderView(sectionTable.getTableHeader());
+        var sectionScroll = serialTableScroll(sectionTable, 2); sectionScroll.setColumnHeaderView(sectionTable.getTableHeader());
         configureTable(sectionTable, 165, 75, 165, 130, 80, 170);
         sectionTable.getSelectionModel().addListSelectionListener(event -> {
             if (!event.getValueIsAdjusting()) updateSeriesActionState();
         });
-        sectionScroll.setMinimumSize(new Dimension(100, 70));
         final var recordsConstraints = new java.awt.GridBagConstraints();
         recordsConstraints.gridx = 0;
         recordsConstraints.gridy = 0;
@@ -1231,7 +1242,6 @@ public final class CciWorkspacePanel extends JPanel implements AutoCloseable {
                 remove, undoSeriesAction, redoSeriesAction, measureSeries)) serialActions.add(action);
         panel.add(serialActions, BorderLayout.SOUTH);
         serialSummaryScroll.setPreferredSize(new Dimension(600, 110));
-        serialSummaryScroll.setMinimumSize(new Dimension(100, 54));
         serialSummaryScroll.setColumnHeaderView(seriesTable.getTableHeader());
         configureTable(seriesTable, 105, 105, 115, 190, 125, 120, 75, 75,
                 75, 85, 220, 140, 140, 150, 160, 125, 125, 150, 160, 195,
@@ -1255,6 +1265,24 @@ public final class CciWorkspacePanel extends JPanel implements AutoCloseable {
             serialTables.repaint();
         });
         return panel;
+    }
+
+    private static JScrollPane serialTableScroll(JTable table, int minimumRows) {
+        return new JScrollPane(table) {
+            @Override public Dimension getMinimumSize() {
+                final Dimension inherited = super.getMinimumSize();
+                final var insets = getInsets();
+                final var border = getViewportBorder();
+                final var viewportInsets = border == null ? new java.awt.Insets(0, 0, 0, 0)
+                        : border.getBorderInsets(this);
+                final int header = getColumnHeader() == null ? 0 : getColumnHeader().getPreferredSize().height;
+                final int scrollbar = getHorizontalScrollBarPolicy() == HORIZONTAL_SCROLLBAR_NEVER
+                        ? 0 : getHorizontalScrollBar().getPreferredSize().height;
+                final int requiredHeight = insets.top + insets.bottom + viewportInsets.top + viewportInsets.bottom
+                        + header + scrollbar + table.getRowHeight() * minimumRows;
+                return new Dimension(Math.max(100, inherited.width), Math.max(requiredHeight, inherited.height));
+            }
+        };
     }
 
     private static String readableValue(Object value) {

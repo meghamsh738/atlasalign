@@ -446,6 +446,10 @@ class CciWorkspaceTest {
         AtomicReference<AnalysisWorkspacePanel> holder = new AtomicReference<>();
         SwingUtilities.invokeAndWait(() -> {
             var workspace = new AnalysisWorkspacePanel(() -> job, source);
+            // Windows supplies taller native controls; model that extra chrome on other systems.
+            if (!System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).startsWith("windows"))
+                workspace.setBorder(BorderFactory.createCompoundBorder(workspace.getBorder(),
+                        BorderFactory.createEmptyBorder(0, 0, 20, 0)));
             workspace.restore(job);
             holder.set(workspace);
             ((JTabbedPane) find(workspace, "analysisTasks")).setSelectedIndex(2);
@@ -464,6 +468,8 @@ class CciWorkspaceTest {
                 assertSerialControlsFit(holder.get(), true);
                 assertEquals(doc.serialSections(), cci.currentDocument().serialSections(),
                         "resizing and viewing results must retain exact section records");
+                assertEquals(doc.samplingPlan(), cci.currentDocument().samplingPlan(),
+                        "layout must preserve the reviewed sampling plan");
             });
         } finally {
             SwingUtilities.invokeAndWait(() -> holder.get().close());
@@ -474,13 +480,9 @@ class CciWorkspaceTest {
             boolean summaryPresent) {
         // Exercise a platform with taller scrollbars than the local default.
         var recordsForSizing = (JTable) find(workspace, "cciSerialSections");
-        var recordsScroll = (JScrollPane) recordsForSizing.getParent().getParent();
-        recordsScroll.getHorizontalScrollBar().setPreferredSize(new java.awt.Dimension(16, 26));
+        enlargeTableChrome(recordsForSizing);
         var summaryForSizing = (JTable) find(workspace, "cciSeriesResults");
-        if (summaryForSizing != null) {
-            var summaryScroll = (JScrollPane) summaryForSizing.getParent().getParent();
-            summaryScroll.getHorizontalScrollBar().setPreferredSize(new java.awt.Dimension(16, 26));
-        }
+        if (summaryForSizing != null) enlargeTableChrome(summaryForSizing);
         for (int[] size : new int[][] {{820, 650}, {1020, 760}, {1280, 900}}) {
             workspace.setSize(size[0], size[1]);
             layout(workspace);
@@ -492,11 +494,19 @@ class CciWorkspaceTest {
                             + "; scroll=" + viewport.getParent().getBounds()
                             + "; split=" + viewport.getParent().getParent().getBounds());
             for (var name : List.of("cciAddSection", "cciReplaceSection", "cciImportSections",
-                    "cciRemoveSection", "cciUndoSeries", "cciRedoSeries", "cciMeasureSeries")) {
+                    "cciRemoveSection", "cciUndoSeries", "cciRedoSeries", "cciMeasureSeries",
+                    "cciCompleteCoverage", "cciSamplingMethod", "cciIntervalUm")) {
                 var action = find(workspace, name);
                 assertTrue(action.isVisible(), name + " must remain visible");
                 assertContained(workspace, action, name + " must fit beside the serial tables");
             }
+            var coverage = find(workspace, "cciCompleteCoverage");
+            assertTrue(coverage.getWidth() >= coverage.getPreferredSize().width,
+                    "the complete-coverage label must remain readable");
+            assertTrue(find(workspace, "cciIntervalUm").getWidth() >= 60,
+                    "the section interval field must remain usable");
+            assertTrue(find(workspace, "cciSamplingMethod").getWidth() >= 140,
+                    "the sampling method must remain usable");
             var summary = (JTable) find(workspace, "cciSeriesResults");
             if (summaryPresent) {
                 assertNotNull(summary);
@@ -510,6 +520,16 @@ class CciWorkspaceTest {
                 assertNull(summary, "an empty summary must not take space from section records");
             }
         }
+    }
+
+    private static void enlargeTableChrome(JTable table) {
+        var header = table.getTableHeader();
+        var headerSize = header.getPreferredSize();
+        header.setPreferredSize(new java.awt.Dimension(headerSize.width, Math.max(23, headerSize.height)));
+        var scroll = (JScrollPane) table.getParent().getParent();
+        var bar = scroll.getHorizontalScrollBar();
+        var barSize = bar.getPreferredSize();
+        bar.setPreferredSize(new java.awt.Dimension(barSize.width, Math.max(26, barSize.height)));
     }
 
     @Test void artifactRefreshKeepsExactGeneratedAndEditedReferenceAndUndoRestoresRoles() throws Exception {
