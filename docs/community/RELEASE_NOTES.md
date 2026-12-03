@@ -1,4 +1,35 @@
-# AtlasAlign Lite 0.1.0-beta.1
+# Development changes since beta.3
+
+The current development source adds the following workflows. The installable release remains [0.1.0-beta.3](https://github.com/meghamsh738/atlasalign/releases/tag/v0.1.0-beta.3).
+
+- **Slide review and alignment.** Suggest section crops, choose a shape, review the fit on a whole section or visible pieces, and exclude damaged edges. Use manual atlas-region placement when only one region is needed. The newer DeepSlice setup remembers fast successful runs.
+- **Regional analysis.** Map a review crop back to native image pixels, choose a 2D plane or calibrated Z-stack, and export exact ROI masks, raw-channel measurements and regional summaries.
+- **Cell detection.** Train a local detector from examples, save and load versions, correct proposed cells and export counts or per-cell body measurements. A separate ilastik workflow supports external pixel and object classifiers.
+- **Injury analysis.** Preview and edit tissue traces on one-hemisphere or bilateral inputs, track preparation artifacts and combine reviewed sections when spacing is known.
+- **Optional AI access.** Ask a local assistant to list selected sections, calculate a border preview and open it in Fiji. The direct OpenAI command uses an account key supplied by the researcher.
+
+[All guides](README.md) · [Calibration and limitations](VALIDATION.md) · [Build these modules](DEVELOPMENT.md)
+
+## AtlasAlign Lite 0.1.0-beta.3
+
+Community beta prepared 11 September 2026. Install into a separate Fiji copy for evaluation.
+
+## Changes
+
+- Multichannel and composite inspection with registration pinned to a selected C/Z/T.
+- Selected-channel exports from the reviewed optical plane, with source-coordinate crops and masks.
+- Complete review-project saving, Save as, autosave, exact geometry and ROI-draft restoration, plus batch checkpoints.
+- Clearer manual Move/Rotate/Scale controls, numeric adjustments, and tissue-clipping control.
+
+## Validation and limits
+
+The underlying candidate passed 947 Java and 271 Python tests, with 16 environment skips, plus Windows/macOS/Linux CI. Fresh macOS checks covered multichannel intake, display controls, save/reopen, ROI drafts, selected-plane export and unsaved-close behavior. Independent TIFF reading verified exported source pixels, masks, calibration and C/Z/T mappings. Windows/Linux native GUI and a full native batch walkthrough were not performed; batch and migration behavior have automated coverage.
+
+The release changes version metadata and documentation without changing alignment behavior. Release packaging verification is recorded alongside the downloadable artifacts. Atlas alignment still requires anatomical review; these checks do not establish anatomical accuracy. The earlier demo shows the workflow using the earlier UI.
+
+---
+
+## AtlasAlign Lite 0.1.0-beta.1
 
 Community beta, 8 September 2026. Install into a separate Fiji copy for evaluation.
 
