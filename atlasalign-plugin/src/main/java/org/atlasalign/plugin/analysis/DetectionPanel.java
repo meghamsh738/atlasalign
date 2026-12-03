@@ -345,6 +345,7 @@ public final class DetectionPanel extends JPanel implements AutoCloseable {
     }
     private void updateStepUi() {
         final int index = tabs.getSelectedIndex();
+        updateProgressVisibility();
         final List<String> labels = List.of("Input", "Model", "Preview / run", "Review", "Results / export");
         if (index >= 0 && index < labels.size()) {
             stepLabel.setText("Step " + (index + 1) + " of 5 · " + labels.get(index));
@@ -933,8 +934,15 @@ public final class DetectionPanel extends JPanel implements AutoCloseable {
         }; worker.execute();
     }
     private void showProgress() { progress.setValue((int) Math.round(100 * fraction)); progress.setString(String.format(java.util.Locale.ROOT, "%s · %d%% stages · %.1f s", stage, progress.getValue(), (System.nanoTime() - started) / 1e9)); }
+    private void updateProgressVisibility() {
+        // Give the image and object table the extra row during manual review.
+        boolean show = controlsBusy || tabs.getSelectedIndex() != 3;
+        progress.setVisible(show);
+        cancel.setVisible(show);
+    }
     private void busy(boolean value) {
         controlsBusy = value;
+        updateProgressVisibility();
         controls.forEach(c -> c.setEnabled(!value)); cancel.setEnabled(value);
         updateReadiness(); updateExportReadiness();
         final int index = tabs.getSelectedIndex(); stepBack.setEnabled(!value && (index > 0 || index == 5)); stepNext.setEnabled(!value && index >= 0 && index < 4);

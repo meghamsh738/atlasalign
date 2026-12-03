@@ -403,9 +403,11 @@ class DeepSliceProcessBridgeTest {
                 temporaryDirectory.resolve(
                         "runtime-" + Math.abs(worker.hashCode())),
                 worker);
+        // A shared runner may take several seconds to start Python. This case
+        // checks the response itself; the timeout has its own test above.
         final DeepSliceUnavailableException error = assertThrows(
                 DeepSliceUnavailableException.class,
-                () -> bridge(installed, Duration.ofSeconds(5))
+                () -> bridge(installed, Duration.ofSeconds(30))
                         .estimate(input()));
         assertEquals(ManualFallbackReason.INVALID_WORKER_OUTPUT,
                 error.reason());
