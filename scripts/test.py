@@ -8,6 +8,7 @@ import sys
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--ci", action="store_true", help="Keep functional assertions; collect timing without workstation budgets or native DeepSlice sandbox certification")
+parser.add_argument("--fiji", action="store_true", help="Test the six modules installed in Fiji")
 options = parser.parse_args()
 
 root = Path(__file__).resolve().parents[1]
@@ -22,4 +23,6 @@ if env.get("MAVEN_REPOSITORY"):
     args.append("-Dmaven.repo.local=" + env["MAVEN_REPOSITORY"])
 if options.ci:
     args.extend(["-Datlasalign.performanceChecks=false", "-Datlasalign.nativeSandboxChecks=false"])
+if options.fiji:
+    args.extend(["-pl", "atlasalign-plugin", "-am"])
 subprocess.run(args + ["verify"], cwd=root, env=env, check=True)

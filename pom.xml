@@ -166,7 +166,7 @@
     </repository>
     <repository>
       <id>ome-releases</id>
-      <url>https://artifacts.openmicroscopy.org/artifactory/maven</url>
+      <url>https://artifacts.openmicroscopy.org/artifactory/ome.releases</url>
       <snapshots><enabled>false</enabled></snapshots>
     </repository>
     <repository>

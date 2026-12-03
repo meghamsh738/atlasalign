@@ -27,9 +27,9 @@ jobs:
       - name: Prepare Fiji's pinned HDF5 libraries
         working-directory: public-source
         run: python .github/fiji-libraries/prepare.py
-      - name: Full portable tests and build
+      - name: Test and build the six Fiji plugin modules
         working-directory: public-source
-        run: python scripts/test.py --ci
+        run: python scripts/test.py --ci --fiji
       - name: Package beta and updater input
         working-directory: public-source
         run: python scripts/package_beta.py --output dist
@@ -40,3 +40,6 @@ jobs:
         with:
           name: beta-${{ matrix.os }}
           path: public-source/dist
+      - name: Test and build the separate ABBA adapter
+        working-directory: public-source
+        run: mvn --batch-mode --no-transfer-progress -pl atlasalign-abba-adapter -am verify

@@ -66,7 +66,13 @@ public final class LocalIlastik {
         } finally {
             if (!finished) {
                 // Capture descendants before terminating their parent; never kill unrelated ilastik sessions.
-                final List<ProcessHandle> children = process.descendants().toList();
+                List<ProcessHandle> children;
+                try {
+                    children = process.descendants().toList();
+                } catch (RuntimeException unavailable) {
+                    // Sandboxed JVMs can deny the process listing. We still own the launched process.
+                    children = List.of();
+                }
                 children.forEach(ProcessHandle::destroy); process.destroy();
                 try { process.waitFor(500, TimeUnit.MILLISECONDS); } catch (InterruptedException error) { Thread.currentThread().interrupt(); }
                 children.stream().filter(ProcessHandle::isAlive).forEach(ProcessHandle::destroyForcibly);
